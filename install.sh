@@ -24,7 +24,11 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 fi
 
+# Stop any legacy floating widget window before switching to windowless desktop-bg mode
+"$BIN_DIR/maple-pulse" quit >/dev/null 2>&1 || true
+
 systemctl --user daemon-reload
 systemctl --user enable --now maple-pulse.service
-echo "Installed Maple Pulse and started maple-pulse.service."
-echo "Run 'maple-pulse' anytime (or open 'Maple Pulse' in your app launcher) to show/focus the widget."
+systemctl --user restart maple-pulse.service
+echo "Installed Maple Pulse and started maple-pulse.service (windowless desktop-background HUD mode)."
+echo "Use 'maple-pulse restore-wallpaper' to revert your wallpaper anytime, or 'maple-pulse widget' for the optional floating window."

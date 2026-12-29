@@ -1,0 +1,670 @@
+"""Windowless desktop-background HUD renderer for GNOME Wayland.
+
+Composites a razor-sharp Cairo + PangoCairo bullion HUD directly onto the user's
+GNOME desktop wallpaper (preserving exact native resolution and user wallpaper
+changes) so no floating window, taskbar icon, or Alt+Tab entry exists.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import io
+import json
+import math
+import os
+from pathlib import Path
+import time
+from typing import Callable
+from urllib.parse import unquote, urlparse
+
+from .models import PulseConfig, ScanSnapshot, default_config_path
+from .monitor import ET_ZONE, MonitorState, is_in_drip_watch
+
+MANAGED_URI_MARKER = "maple-pulse/wallpaper-"
+GNOME_BG_SCHEMA = "org.gnome.desktop.background"
+
+
+def default_wallpaper_backup_path() -> Path:
+    return default_config_path().parent / "original_wallpaper.json"
+
+
+def default_wallpaper_dir() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return base / "maple-pulse"
+
+
+def is_managed_wallpaper_uri(uri: str) -> bool:
+    return MANAGED_URI_MARKER in (uri or "")
+
+
+def sync_original_wallpaper_backup(
+    get_current_uris: Callable[[], dict[str, str]],
+    backup_path: Path | None = None,
+) -> dict[str, str]:
+    """Persist unmodified user wallpaper URIs, auto-tracking user changes."""
+    path = backup_path or default_wallpaper_backup_path()
+    stored: dict[str, str] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                stored = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+        except (OSError, ValueError):
+            stored = {}
+
+    current = get_current_uris()
+    changed = False
+    for key in ("picture_uri", "picture_uri_dark"):
+        cur_val = current.get(key, "")
+        if cur_val and not is_managed_wallpaper_uri(cur_val):
+            if stored.get(key) != cur_val:
+                stored[key] = cur_val
+                changed = True
+        elif key not in stored:
+            stored[key] = ""
+            changed = True
+
+    if changed or not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    return stored
+
+
+def _gnome_bg_settings():
+    from gi.repository import Gio
+
+    return Gio.Settings.new(GNOME_BG_SCHEMA)
+
+
+def restore_original_wallpaper(backup_path: Path | None = None) -> bool:
+    """Restore the user's saved original GNOME wallpaper URIs."""
+    path = backup_path or default_wallpaper_backup_path()
+    if not path.exists():
+        return False
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(stored, dict):
+            return False
+    except (OSError, ValueError):
+        return False
+
+    settings = _gnome_bg_settings()
+    restored = False
+    for schema_key, dict_key in (("picture-uri", "picture_uri"), ("picture-uri-dark", "picture_uri_dark")):
+        cur = settings.get_string(schema_key)
+        orig = stored.get(dict_key, "")
+        if is_managed_wallpaper_uri(cur) and orig and not is_managed_wallpaper_uri(orig):
+            settings.set_string(schema_key, orig)
+            restored = True
+    return restored
+
+
+def _parse_hex_rgb(hex_color: str) -> tuple[float, float, float]:
+    raw = (hex_color or "#0b1014").strip().lstrip("#")
+    if len(raw) == 6:
+        try:
+            r = int(raw[0:2], 16) / 255.0
+            g = int(raw[2:4], 16) / 255.0
+            b = int(raw[4:6], 16) / 255.0
+            return r, g, b
+        except ValueError:
+            pass
+    return (0.043, 0.063, 0.078)
+
+
+def _uri_to_local_path(uri: str) -> Path | None:
+    if not uri:
+        return None
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        return Path(unquote(parsed.path))
+    p = Path(uri)
+    return p if p.exists() else None
+
+
+def _load_base_surface(uri: str, fallback_color: str = "#0b1014"):
+    """Load the user's base wallpaper into a fresh writable ARGB32 Cairo surface."""
+    import cairo
+
+    src_path = _uri_to_local_path(uri)
+    loaded_surface = None
+
+    if src_path is not None and src_path.is_file():
+        if src_path.suffix.lower() == ".png":
+            try:
+                loaded_surface = cairo.ImageSurface.create_from_png(str(src_path))
+            except Exception:
+                loaded_surface = None
+        if loaded_surface is None:
+            try:
+                import gi
+
+                gi.require_version("GdkPixbuf", "2.0")
+                from gi.repository import GdkPixbuf
+
+                pb = GdkPixbuf.Pixbuf.new_from_file(str(src_path))
+                ok, png_bytes = pb.save_to_bufferv("png", [], [])
+                if ok and png_bytes:
+                    loaded_surface = cairo.ImageSurface.create_from_png(io.BytesIO(png_bytes))
+            except Exception:
+                loaded_surface = None
+
+    if loaded_surface is not None:
+        w, h = loaded_surface.get_width(), loaded_surface.get_height()
+        out = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(out)
+        cr.set_source_surface(loaded_surface, 0, 0)
+        cr.paint()
+        return out
+
+    # Fallback solid wallpaper matching native 4K 16:9
+    out = cairo.ImageSurface(cairo.FORMAT_ARGB32, 3840, 2160)
+    cr = cairo.Context(out)
+    r, g, b = _parse_hex_rgb(fallback_color)
+    cr.set_source_rgb(r, g, b)
+    cr.paint()
+    return out
+
+
+def _rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def _format_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    hrs, rem = divmod(sec, 3600)
+    mins = rem // 60
+    if hrs > 0:
+        return f"{hrs}h {mins}m"
+    if mins > 0:
+        return f"{mins}m"
+    return f"{sec}s"
+
+
+def _format_et(epoch: float, with_seconds: bool = False) -> str:
+    dt = datetime.fromtimestamp(epoch, tz=timezone.utc).astimezone(ET_ZONE)
+    fmt = "%-I:%M:%S %p ET" if with_seconds else "%-I:%M %p ET"
+    return dt.strftime(fmt)
+
+
+def _draw_text(
+    cr,
+    text: str,
+    x: float,
+    y: float,
+    px_size: float,
+    rgba: tuple[float, float, float, float],
+    weight: str = "Regular",
+    family: str = "Sans",
+    align_right: bool = False,
+) -> tuple[int, int]:
+    import gi
+
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+
+    layout = PangoCairo.create_layout(cr)
+    desc = Pango.FontDescription.from_string(f"{family} {weight} {max(8, int(round(px_size)))}px")
+    layout.set_font_description(desc)
+    layout.set_text(text, -1)
+    tw, th = layout.get_pixel_size()
+    draw_x = x - tw if align_right else x
+    cr.save()
+    cr.set_source_rgba(*rgba)
+    cr.move_to(draw_x, y)
+    PangoCairo.show_layout(cr, layout)
+    cr.restore()
+    return tw, th
+
+
+def _measure_text(cr, text: str, px_size: float, weight: str = "Regular", family: str = "Sans") -> tuple[int, int]:
+    import gi
+
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+
+    layout = PangoCairo.create_layout(cr)
+    desc = Pango.FontDescription.from_string(f"{family} {weight} {max(8, int(round(px_size)))}px")
+    layout.set_font_description(desc)
+    layout.set_text(text, -1)
+    return layout.get_pixel_size()
+
+
+def _draw_pill(
+    cr,
+    text: str,
+    right_x: float,
+    y: float,
+    px_size: float,
+    bg_rgba: tuple[float, float, float, float],
+    border_rgba: tuple[float, float, float, float],
+    fg_rgba: tuple[float, float, float, float],
+    pad_x: float,
+    pad_y: float,
+    radius: float,
+    border_w: float,
+    weight: str = "Bold",
+    family: str = "Sans",
+) -> tuple[float, float]:
+    tw, th = _measure_text(cr, text, px_size, weight=weight, family=family)
+    pw = tw + 2.0 * pad_x
+    ph = th + 2.0 * pad_y
+    px = right_x - pw
+    _rounded_rect(cr, px, y, pw, ph, radius)
+    cr.set_source_rgba(*bg_rgba)
+    cr.fill_preserve()
+    cr.set_source_rgba(*border_rgba)
+    cr.set_line_width(border_w)
+    cr.stroke()
+    _draw_text(cr, text, px + pad_x, y + pad_y, px_size, fg_rgba, weight=weight, family=family)
+    return pw, ph
+
+
+def render_hud_on_surface(
+    surface,
+    snap: ScanSnapshot,
+    state: MonitorState,
+    config: PulseConfig,
+    mode_label: str = "STANDARD",
+    now_epoch: float | None = None,
+) -> tuple[int, int, int, int]:
+    """Composite the Maple Pulse bullion HUD directly onto a Cairo surface.
+
+    Returns the rendered card bounding box (x, y, w, h) in surface pixels.
+    """
+    import cairo
+
+    cr = cairo.Context(surface)
+    cr.set_antialias(cairo.ANTIALIAS_BEST)
+
+    sw, sh = surface.get_width(), surface.get_height()
+    scale_mul = max(0.6, min(2.0, float(config.bg_scale or 1.0)))
+    u = (sh / 1080.0) * scale_mul
+
+    card_w = 430.0 * u
+    card_h = 266.0 * u
+    margin_x = 28.0 * u
+    margin_top = 48.0 * u  # clears GNOME top bar cleanly
+    margin_bottom = 32.0 * u
+
+    pos = (config.bg_position or "top-right").strip().lower()
+    if pos == "top-left":
+        cx, cy = margin_x, margin_top
+    elif pos == "bottom-left":
+        cx, cy = margin_x, sh - card_h - margin_bottom
+    elif pos == "bottom-right":
+        cx, cy = sw - card_w - margin_x, sh - card_h - margin_bottom
+    else:
+        cx, cy = sw - card_w - margin_x, margin_top
+
+    now_ts = now_epoch if now_epoch is not None else time.time()
+    drip_active, drip_rem = is_in_drip_watch(now_ts, state, config)
+
+    # Outer ambient shadow (3 soft passes)
+    for step, alpha in ((8.0, 0.14), (4.0, 0.20), (2.0, 0.24)):
+        _rounded_rect(
+            cr,
+            cx - step * u * 0.5,
+            cy + step * u * 0.6,
+            card_w + step * u,
+            card_h + step * u,
+            15.0 * u,
+        )
+        cr.set_source_rgba(0.0, 0.0, 0.0, alpha)
+        cr.fill()
+
+    # Main frosted obsidian glass card
+    if snap.error:
+        border_col = (0.94, 0.27, 0.27, 0.90)
+        bg_top = (0.11, 0.05, 0.06, 0.88)
+        bg_bot = (0.05, 0.04, 0.05, 0.92)
+    elif snap.in_stock:
+        border_col = (0.06, 0.73, 0.51, 0.92)
+        bg_top = (0.04, 0.11, 0.08, 0.88)
+        bg_bot = (0.03, 0.06, 0.05, 0.92)
+    elif drip_active:
+        border_col = (0.96, 0.62, 0.04, 0.92)
+        bg_top = (0.12, 0.08, 0.03, 0.88)
+        bg_bot = (0.06, 0.05, 0.03, 0.92)
+    else:
+        border_col = (0.20, 0.34, 0.26, 0.85)
+        bg_top = (0.05, 0.08, 0.07, 0.86)
+        bg_bot = (0.03, 0.05, 0.04, 0.91)
+
+    grad = cairo.LinearGradient(cx, cy, cx, cy + card_h)
+    grad.add_color_stop_rgba(0.0, *bg_top)
+    grad.add_color_stop_rgba(1.0, *bg_bot)
+    _rounded_rect(cr, cx, cy, card_w, card_h, 14.0 * u)
+    cr.set_source(grad)
+    cr.fill_preserve()
+    cr.set_source_rgba(*border_col)
+    cr.set_line_width(1.6 * u)
+    cr.stroke()
+
+    pad = 16.0 * u
+    ix = cx + pad
+    ir = cx + card_w - pad
+    iw = card_w - 2.0 * pad
+
+    # 1. Header row: Title + Stock Pill
+    y = cy + 13.0 * u
+    _draw_text(cr, "MAPLE PULSE", ix, y, 13.5 * u, (0.96, 0.82, 0.38, 1.0), weight="Bold")
+    _draw_text(
+        cr,
+        f"2027 1 oz RCM Gold Maple · #{config.sku}",
+        ix,
+        y + 17.5 * u,
+        10.0 * u,
+        (0.55, 0.69, 0.61, 0.95),
+    )
+
+    if snap.error:
+        pill_txt = "⚠ FEED ERROR"
+        p_bg, p_bd, p_fg = (0.55, 0.12, 0.12, 0.95), (0.94, 0.27, 0.27, 1.0), (1.0, 0.92, 0.92, 1.0)
+        sub_line = snap.error[:64]
+    elif snap.in_stock:
+        pill_txt = "● IN STOCK ON COSTCO"
+        p_bg, p_bd, p_fg = (0.02, 0.59, 0.41, 0.95), (0.20, 0.83, 0.60, 1.0), (1.0, 1.0, 1.0, 1.0)
+        if snap.in_stock_since_epoch:
+            dur = _format_duration(now_ts - snap.in_stock_since_epoch)
+            sub_line = f"Open {dur} · since {_format_et(snap.in_stock_since_epoch)}  (median sellout 12–13m)"
+        else:
+            sub_line = "Live stock detected on Costco.com"
+    elif drip_active:
+        mins_left = max(1, math.ceil(drip_rem / 60))
+        pill_txt = f"⚡ DRIP WATCH ({mins_left}m)"
+        p_bg, p_bd, p_fg = (0.85, 0.47, 0.02, 0.95), (0.99, 0.75, 0.14, 1.0), (0.06, 0.07, 0.08, 1.0)
+        sub_line = "Recently sold out · scanning every 30s for cart-expiration drips"
+    else:
+        pill_txt = "○ OUT OF STOCK"
+        p_bg, p_bd, p_fg = (0.20, 0.25, 0.30, 0.92), (0.38, 0.44, 0.50, 0.9), (0.86, 0.90, 0.92, 1.0)
+        sub_line = (
+            f"Last restock: {snap.last_drop_summary}"
+            if snap.last_drop_summary
+            else "Monitoring for next Costco.com drop (peak 11 AM–2 PM ET)"
+        )
+
+    _draw_pill(
+        cr,
+        pill_txt,
+        right_x=ir,
+        y=y + 1.0 * u,
+        px_size=10.5 * u,
+        bg_rgba=p_bg,
+        border_rgba=p_bd,
+        fg_rgba=p_fg,
+        pad_x=9.0 * u,
+        pad_y=4.0 * u,
+        radius=999.0,
+        border_w=1.0 * u,
+    )
+
+    _draw_text(cr, sub_line, ix, y + 33.0 * u, 10.0 * u, (0.64, 0.78, 0.70, 0.92))
+
+    # 2. Side-by-side Spot & Costco Maple Price subcards
+    box_y = cy + 63.0 * u
+    box_h = 68.0 * u
+    gap = 10.0 * u
+    half_w = (iw - gap) / 2.0
+
+    for bx in (ix, ix + half_w + gap):
+        _rounded_rect(cr, bx, box_y, half_w, box_h, 9.0 * u)
+        cr.set_source_rgba(0.08, 0.12, 0.10, 0.88)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.14, 0.24, 0.19, 0.92)
+        cr.set_line_width(1.0 * u)
+        cr.stroke()
+
+    # Left subcard: Gold Spot
+    lx = ix + 10.0 * u
+    _draw_text(cr, "GOLD SPOT (1 OZ XAU)", lx, box_y + 7.0 * u, 9.0 * u, (0.52, 0.67, 0.59, 0.95), weight="Bold")
+    spot_txt = f"${snap.spot_price:,.2f}" if snap.spot_price is not None else "—"
+    _draw_text(cr, spot_txt, lx, box_y + 20.0 * u, 21.0 * u, (0.95, 0.98, 0.96, 1.0), weight="Bold", family="Monospace")
+    if snap.spot_change_pct is not None:
+        arrow = "▲" if snap.spot_change_pct >= 0 else "▼"
+        chg_col = (0.20, 0.83, 0.60, 1.0) if snap.spot_change_pct >= 0 else (0.97, 0.44, 0.44, 1.0)
+        _draw_text(
+            cr,
+            f"{arrow} {abs(snap.spot_change_pct):.2f}% today",
+            lx,
+            box_y + 49.0 * u,
+            10.0 * u,
+            chg_col,
+            weight="Bold",
+        )
+    else:
+        _draw_text(cr, snap.spot_source or "Live Spot", lx, box_y + 49.0 * u, 10.0 * u, (0.56, 0.69, 0.62, 0.9))
+
+    # Right subcard: Costco Maple Price
+    rx = ix + half_w + gap + 10.0 * u
+    m_hdr = "COSTCO PRICE (LIVE)" if snap.price_is_live else "LAST LISTED PRICE"
+    _draw_text(cr, m_hdr, rx, box_y + 7.0 * u, 9.0 * u, (0.52, 0.67, 0.59, 0.95), weight="Bold")
+    maple_txt = f"${snap.maple_price:,.2f}" if snap.maple_price is not None else "—"
+    _draw_text(cr, maple_txt, rx, box_y + 20.0 * u, 21.0 * u, (0.98, 0.75, 0.14, 1.0), weight="Bold", family="Monospace")
+    net_sub = (
+        f"Net ({config.rewards_pct:g}% back): ${snap.spread.net_price:,.2f}"
+        if snap.spread is not None
+        else "Net after rewards: —"
+    )
+    _draw_text(cr, net_sub, rx, box_y + 49.0 * u, 10.0 * u, (0.64, 0.78, 0.70, 0.95))
+
+    # 3. ABOVE vs. BELOW SPOT Verdict rows
+    def _verdict_colors(status: str):
+        if status == "BELOW SPOT":
+            return (0.02, 0.31, 0.23, 0.96), (0.06, 0.73, 0.51, 1.0), (0.43, 0.91, 0.72, 1.0)
+        if status == "ABOVE SPOT":
+            return (0.28, 0.15, 0.03, 0.96), (0.96, 0.62, 0.04, 1.0), (0.99, 0.83, 0.30, 1.0)
+        return (0.14, 0.18, 0.22, 0.95), (0.45, 0.50, 0.55, 1.0), (0.90, 0.92, 0.94, 1.0)
+
+    v1_y = cy + 141.0 * u
+    v2_y = cy + 170.0 * u
+    _draw_text(cr, "Sticker vs. Spot", ix, v1_y + 4.0 * u, 11.0 * u, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+    tax_part = f" +{config.tax_pct:g}% tax" if config.tax_pct > 0 else ""
+    _draw_text(
+        cr,
+        f"Net ({config.rewards_pct:g}% back{tax_part}) vs. Spot",
+        ix,
+        v2_y + 4.0 * u,
+        11.0 * u,
+        (0.76, 0.86, 0.80, 0.95),
+        weight="Bold",
+    )
+
+    if snap.spread is not None:
+        sp = snap.spread
+        s_arr = "▲" if sp.sticker_delta > 0.005 else ("▼" if sp.sticker_delta < -0.005 else "●")
+        s_sgn = "+" if sp.sticker_delta >= 0 else "-"
+        s_txt = f"{s_arr} {sp.sticker_status}  {s_sgn}${abs(sp.sticker_delta):,.2f} ({s_sgn}{abs(sp.sticker_pct):.2f}%)"
+        _draw_pill(
+            cr, s_txt, ir, v1_y, 10.5 * u, *_verdict_colors(sp.sticker_status),
+            pad_x=9.0 * u, pad_y=3.5 * u, radius=6.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+
+        n_arr = "▲" if sp.net_delta > 0.005 else ("▼" if sp.net_delta < -0.005 else "●")
+        n_sgn = "+" if sp.net_delta >= 0 else "-"
+        n_txt = f"{n_arr} {sp.net_status}  {n_sgn}${abs(sp.net_delta):,.2f} ({n_sgn}{abs(sp.net_pct):.2f}%)"
+        _draw_pill(
+            cr, n_txt, ir, v2_y, 10.5 * u, *_verdict_colors(sp.net_status),
+            pad_x=9.0 * u, pad_y=3.5 * u, radius=6.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+
+    # 4. Center-zero Spot Spread Gauge
+    g_label_y = cy + 201.0 * u
+    bar_y = cy + 216.0 * u
+    bar_h = 9.0 * u
+    mid_x = ix + iw / 2.0
+
+    _draw_text(cr, "BELOW SPOT (-5%)", ix, g_label_y, 8.8 * u, (0.43, 0.90, 0.72, 0.90), weight="Bold")
+    _draw_text(cr, "SPOT", mid_x - 12.0 * u, g_label_y, 8.8 * u, (0.90, 0.95, 0.92, 0.85), weight="Bold")
+    _draw_text(cr, "ABOVE SPOT (+5%)", ir, g_label_y, 8.8 * u, (0.98, 0.80, 0.35, 0.90), weight="Bold", align_right=True)
+
+    cr.set_source_rgba(0.05, 0.27, 0.19, 0.90)
+    cr.rectangle(ix, bar_y, iw / 2.0, bar_h)
+    cr.fill()
+    cr.set_source_rgba(0.32, 0.18, 0.05, 0.90)
+    cr.rectangle(mid_x, bar_y, iw / 2.0, bar_h)
+    cr.fill()
+    cr.set_source_rgba(0.22, 0.35, 0.28, 0.95)
+    cr.set_line_width(1.0 * u)
+    cr.rectangle(ix, bar_y, iw, bar_h)
+    cr.stroke()
+
+    # Center hairline
+    cr.set_source_rgba(0.95, 0.98, 0.96, 0.95)
+    cr.set_line_width(1.6 * u)
+    cr.move_to(mid_x, bar_y - 3.5 * u)
+    cr.line_to(mid_x, bar_y + bar_h + 3.5 * u)
+    cr.stroke()
+
+    if snap.spread is not None:
+        span = 5.0
+
+        def _px(pct: float) -> float:
+            clamped = max(-span, min(span, pct))
+            return ix + ((clamped + span) / (2.0 * span)) * iw
+
+        sx = _px(snap.spread.sticker_pct)
+        show_net = config.rewards_pct > 0 or config.tax_pct > 0
+        nx = _px(snap.spread.net_pct) if show_net else None
+
+        if nx is not None:
+            cr.set_source_rgba(0.45, 0.85, 0.70, 0.65)
+            cr.set_line_width(3.0 * u)
+            cr.move_to(nx, bar_y + bar_h / 2.0)
+            cr.line_to(sx, bar_y + bar_h / 2.0)
+            cr.stroke()
+
+        # Sticker dot
+        cr.set_source_rgba(
+            *(
+                (0.98, 0.75, 0.14, 1.0)
+                if snap.spread.sticker_pct > 0.005
+                else (0.06, 0.73, 0.51, 1.0)
+            )
+        )
+        cr.arc(sx, bar_y + bar_h / 2.0, 5.2 * u, 0.0, 2.0 * math.pi)
+        cr.fill()
+
+        # Net dot
+        if nx is not None:
+            cr.set_source_rgba(
+                *(
+                    (0.20, 0.90, 0.62, 1.0)
+                    if snap.spread.net_pct <= 0.005
+                    else (0.96, 0.62, 0.05, 1.0)
+                )
+            )
+            cr.arc(nx, bar_y + bar_h / 2.0, 5.2 * u, 0.0, 2.0 * math.pi)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.03, 0.07, 0.05, 1.0)
+            cr.set_line_width(1.2 * u)
+            cr.stroke()
+
+    # 5. Footer telemetry bar
+    fy = cy + card_h - 23.0 * u
+    cgi_s = "ERR" if not snap.cgi.ok else ("IN" if snap.cgi.in_stock else "OUT")
+    bra_s = "ERR" if not snap.bra.ok else ("IN" if snap.bra.in_stock else "OUT")
+    _draw_text(
+        cr,
+        f"CGI 30s: {cgi_s} · BRA: {bra_s}  |  {mode_label}",
+        ix,
+        fy,
+        9.5 * u,
+        (0.50, 0.66, 0.57, 0.95),
+        family="Monospace",
+    )
+    _draw_text(
+        cr,
+        f"Updated {_format_et(snap.timestamp_epoch)}",
+        ir,
+        fy,
+        9.5 * u,
+        (0.50, 0.66, 0.57, 0.95),
+        family="Monospace",
+        align_right=True,
+    )
+
+    return (int(round(cx)), int(round(cy)), int(round(card_w)), int(round(card_h)))
+
+
+def _write_surface_png_atomic(surface, out_path: Path) -> None:
+    from gi.repository import Gio
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    surface.write_to_png(buf)
+    png_bytes = buf.getvalue()
+    # Gio.File.replace_contents atomically replaces and emits CHANGES_DONE_HINT
+    # so GNOME Shell's BackgroundCache file monitor live-reloads cleanly.
+    gfile = Gio.File.new_for_path(str(out_path))
+    gfile.replace_contents(
+        png_bytes,
+        None,
+        False,
+        Gio.FileCreateFlags.REPLACE_DESTINATION,
+        None,
+    )
+
+
+def update_desktop_background(
+    snap: ScanSnapshot,
+    state: MonitorState,
+    config: PulseConfig,
+    mode_label: str = "STANDARD",
+    backup_path: Path | None = None,
+    output_dir: Path | None = None,
+) -> dict[str, Path]:
+    """Composite HUD onto the user's wallpaper(s) and update GNOME background."""
+    settings = _gnome_bg_settings()
+    fallback_color = settings.get_string("primary-color") or "#0b1014"
+
+    orig = sync_original_wallpaper_backup(
+        get_current_uris=lambda: {
+            "picture_uri": settings.get_string("picture-uri"),
+            "picture_uri_dark": settings.get_string("picture-uri-dark"),
+        },
+        backup_path=backup_path,
+    )
+
+    out_root = output_dir or default_wallpaper_dir()
+    dark_out = out_root / "wallpaper-dark.png"
+    light_out = out_root / "wallpaper-light.png"
+    written: dict[str, Path] = {}
+
+    dark_src = orig.get("picture_uri_dark") or orig.get("picture_uri") or ""
+    light_src = orig.get("picture_uri") or orig.get("picture_uri_dark") or ""
+
+    # Render dark wallpaper
+    dark_surf = _load_base_surface(dark_src, fallback_color=fallback_color)
+    render_hud_on_surface(dark_surf, snap, state, config, mode_label=mode_label)
+    _write_surface_png_atomic(dark_surf, dark_out)
+    written["dark"] = dark_out
+
+    if light_src == dark_src:
+        light_target_uri = dark_out.as_uri()
+    else:
+        light_surf = _load_base_surface(light_src, fallback_color=fallback_color)
+        render_hud_on_surface(light_surf, snap, state, config, mode_label=mode_label)
+        _write_surface_png_atomic(light_surf, light_out)
+        written["light"] = light_out
+        light_target_uri = light_out.as_uri()
+
+    dark_target_uri = dark_out.as_uri()
+
+    if settings.get_string("picture-uri-dark") != dark_target_uri:
+        settings.set_string("picture-uri-dark", dark_target_uri)
+    if settings.get_string("picture-uri") != light_target_uri:
+        settings.set_string("picture-uri", light_target_uri)
+
+    return written

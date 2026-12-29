@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maple-pulse"
-version = "1.0.0"
-description = "GTK4/Libadwaita Wayland desktop widget & restock notifier for Costco 1 oz Gold Maple Leaf stock and live XAU/USD spot spread"
+version = "1.1.0"
+description = "Windowless GNOME Wayland desktop-background HUD, GTK4 widget & restock notifier for Costco 1 oz Gold Maple Leaf stock and live XAU/USD spot spread"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-or-later"}

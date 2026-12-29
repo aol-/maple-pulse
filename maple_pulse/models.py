@@ -53,6 +53,8 @@ class PulseConfig:
     notify_initial_in_stock: bool = True
     webhook_url: str = ""
     http_timeout_sec: float = 8.0
+    bg_position: str = "top-right"  # top-right | bottom-right | top-left | bottom-left
+    bg_scale: float = 1.0
 
     @property
     def search_url(self) -> str:

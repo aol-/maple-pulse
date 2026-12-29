@@ -1,12 +1,21 @@
 [Desktop Entry]
 Type=Application
 Name=Maple Pulse
-GenericName=Costco Gold Maple Leaf Stock & Spot Widget
-Comment=Scans Costco 2027 1 oz Gold Maple Leaf stock, shows live XAU/USD spot spread (above/below), and notifies on restocks
-Exec=%h/.local/bin/maple-pulse widget --background
+GenericName=Costco Gold Maple Leaf Stock & Spot HUD
+Comment=Opens the interactive Maple Pulse bullion HUD (background wallpaper HUD runs automatically via systemd)
+Exec=%h/.local/bin/maple-pulse widget
 Icon=com.yuup.MaplePulse
 Terminal=false
 Categories=Utility;Finance;
-Keywords=gold;maple;costco;spot;bullion;stock;alert;widget;
+Keywords=gold;maple;costco;spot;bullion;stock;alert;widget;wallpaper;
 StartupNotify=true
 StartupWMClass=com.yuup.MaplePulse
+Actions=RefreshBg;RestoreBg;
+
+[Desktop Action RefreshBg]
+Name=Refresh Desktop Background HUD Now
+Exec=%h/.local/bin/maple-pulse desktop-bg --once
+
+[Desktop Action RestoreBg]
+Name=Restore Original Wallpaper
+Exec=%h/.local/bin/maple-pulse restore-wallpaper

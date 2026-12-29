@@ -284,5 +284,80 @@ class CliStatusTests(unittest.TestCase):
         self.assertEqual(parsed["spread"]["net_status"], "BELOW SPOT")
 
 
+class BackgroundHudTests(unittest.TestCase):
+    def test_managed_wallpaper_backup_and_user_change_tracking(self) -> None:
+        from maple_pulse.background_hud import (
+            is_managed_wallpaper_uri,
+            sync_original_wallpaper_backup,
+        )
+
+        self.assertTrue(is_managed_wallpaper_uri("file:///home/user/.local/share/maple-pulse/wallpaper-dark.png"))
+        self.assertFalse(is_managed_wallpaper_uri("file:///usr/share/backgrounds/default.png"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = Path(tmp) / "orig.json"
+            # 1. Initial unmodified user wallpaper saved
+            orig = sync_original_wallpaper_backup(
+                lambda: {
+                    "picture_uri": "file:///usr/share/bg-light.png",
+                    "picture_uri_dark": "file:///usr/share/bg-dark.png",
+                },
+                backup_path=bp,
+            )
+            self.assertEqual(orig["picture_uri_dark"], "file:///usr/share/bg-dark.png")
+
+            # 2. Managed maple-pulse URIs must NEVER overwrite the original backup
+            after_managed = sync_original_wallpaper_backup(
+                lambda: {
+                    "picture_uri": "file:///home/u/.local/share/maple-pulse/wallpaper-light.png",
+                    "picture_uri_dark": "file:///home/u/.local/share/maple-pulse/wallpaper-dark.png",
+                },
+                backup_path=bp,
+            )
+            self.assertEqual(after_managed["picture_uri_dark"], "file:///usr/share/bg-dark.png")
+
+            # 3. User switches wallpaper in GNOME Settings -> automatically adopted!
+            after_user_change = sync_original_wallpaper_backup(
+                lambda: {
+                    "picture_uri": "file:///home/u/Pictures/custom.jpg",
+                    "picture_uri_dark": "file:///home/u/Pictures/custom.jpg",
+                },
+                backup_path=bp,
+            )
+            self.assertEqual(after_user_change["picture_uri_dark"], "file:///home/u/Pictures/custom.jpg")
+
+    def test_cairo_hud_renders_top_right_and_preserves_rest(self) -> None:
+        import cairo
+        from maple_pulse.background_hud import render_hud_on_surface
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1920, 1080)
+        cr = cairo.Context(surf)
+        cr.set_source_rgb(0.1, 0.2, 0.3)
+        cr.paint()
+
+        cfg = PulseConfig(bg_position="top-right", bg_scale=1.0, rewards_pct=4.0)
+        cgi = parse_cgi_html(SAMPLE_CGI_INSTOCK)
+        bra = parse_bra_payload(SAMPLE_BRA_INSTOCK)
+        snap = merge_readings(cgi, bra, cfg, now_epoch=1798575300.0)
+        st = MonitorState(was_in_stock=True)
+
+        bx, by, bw, bh = render_hud_on_surface(
+            surf, snap, st, cfg, mode_label="PEAK 11A–2P ET", now_epoch=1798575300.0
+        )
+        self.assertGreater(bx, 1200)
+        self.assertLess(by, 120)
+        self.assertGreater(bw, 350)
+        self.assertGreater(bh, 200)
+
+        surf.flush()
+        raw = bytes(surf.get_data())
+        stride = surf.get_stride()
+
+        # Bottom-left untouched background pixel (BGRA in little-endian ARGB32)
+        bl_off = 1000 * stride + 50 * 4
+        hud_off = (by + 40) * stride + (bx + 40) * 4
+        self.assertNotEqual(raw[bl_off : bl_off + 4], raw[hud_off : hud_off + 4])
+
+
 if __name__ == "__main__":
     unittest.main()

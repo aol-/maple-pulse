@@ -1,4 +1,4 @@
-"""Maple Pulse — Costco 1 oz Gold Maple Leaf stock & spot-spread desktop widget."""
+"""Maple Pulse — Costco 1 oz Gold Maple Leaf desktop-background HUD & restock notifier."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 APP_ID = "com.yuup.MaplePulse"

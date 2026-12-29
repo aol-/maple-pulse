@@ -1,4 +1,4 @@
-"""Command-line interface for Maple Pulse (widget, status, daemon, test-notify, quit)."""
+"""Command-line interface for Maple Pulse (desktop-bg, widget, status, daemon, restore-wallpaper)."""
 
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ def _print_status_table(snap: ScanSnapshot, config: PulseConfig) -> None:
     print(f"Costco  : {config.product_url}")
 
 
-def _run_daemon(config: PulseConfig, once: bool = False) -> int:
+def _run_background_loop(config: PulseConfig, render_wallpaper: bool = False, once: bool = False) -> int:
     state = MonitorState.load()
     notifier = Notifier()
     stop_flag = False
@@ -85,19 +85,34 @@ def _run_daemon(config: PulseConfig, once: bool = False) -> int:
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
+    update_bg_fn = None
+    if render_wallpaper:
+        from .background_hud import update_desktop_background
+
+        update_bg_fn = update_desktop_background
+
     while not stop_flag:
         snap = scan_once(config)
         events = evaluate_transition(snap, state, config)
         state.save()
-        for ev in events:
-            notifier.send(ev, config, prefer_gi=False)
 
         now_utc = datetime.now(timezone.utc)
         interval_sec, mode = recommended_interval(now_utc, state, config)
+
+        if update_bg_fn is not None:
+            try:
+                update_bg_fn(snap, state, config, mode_label=mode)
+            except Exception as exc:
+                print(f"Wallpaper HUD render error: {exc}", file=sys.stderr, flush=True)
+
+        for ev in events:
+            notifier.send(ev, config, prefer_gi=False)
+
         stock_str = "IN_STOCK" if snap.in_stock else "OUT_OF_STOCK"
         spread_str = format_spread_summary(snap, config)
+        tag = "BG-HUD" if render_wallpaper else "DAEMON"
         print(
-            f"[{now_utc.astimezone(ET_ZONE).strftime('%H:%M:%S ET')}] "
+            f"[{now_utc.astimezone(ET_ZONE).strftime('%H:%M:%S ET')}] [{tag}] "
             f"{stock_str} | {spread_str} | mode={mode} next={interval_sec}s",
             flush=True,
         )
@@ -135,11 +150,11 @@ def _quit_running_widget() -> int:
             timeout=5,
         )
         if res.returncode == 0:
-            print("Stopped running Maple Pulse widget.")
+            print("Stopped running Maple Pulse widget window.")
             return 0
     except Exception:
         pass
-    print("No active Maple Pulse widget instance responded on session D-Bus.")
+    print("No active Maple Pulse floating widget window responded on session D-Bus.")
     return 1
 
 
@@ -160,13 +175,17 @@ def _apply_common_overrides(cfg: PulseConfig, args: argparse.Namespace) -> Pulse
         cfg.webhook_url = args.webhook_url
     if getattr(args, "no_sound", False):
         cfg.sound_enabled = False
+    if getattr(args, "position", None):
+        cfg.bg_position = args.position
+    if getattr(args, "scale", None) is not None:
+        cfg.bg_scale = max(0.6, min(2.0, args.scale))
     return cfg
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="maple-pulse",
-        description="Costco 2027 1 oz Gold Maple Leaf stock scanner, spot-spread HUD widget & restock notifier.",
+        description="Costco 2027 1 oz Gold Maple Leaf windowless desktop-background HUD, CLI & restock notifier.",
     )
     parser.add_argument("--version", action="version", version=f"maple-pulse {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -181,7 +200,24 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--webhook-url", help="Optional Discord/Slack webhook URL (or set MAPLE_PULSE_WEBHOOK_URL)")
         p.add_argument("--no-sound", action="store_true", help="Disable audio chime on notifications")
 
-    p_widget = sub.add_parser("widget", help="Launch the GTK4 + Libadwaita desktop widget")
+    p_bg = sub.add_parser(
+        "desktop-bg",
+        help="Integrate HUD directly into the GNOME desktop background (no window) + restock alerts",
+    )
+    add_common(p_bg)
+    p_bg.add_argument(
+        "--position",
+        choices=["top-right", "bottom-right", "top-left", "bottom-left"],
+        help="Corner placement on the desktop wallpaper (default: top-right)",
+    )
+    p_bg.add_argument(
+        "--scale",
+        type=float,
+        help="HUD size multiplier relative to wallpaper height (0.6–2.0, default: 1.0)",
+    )
+    p_bg.add_argument("--once", action="store_true", help="Render once and exit")
+
+    p_widget = sub.add_parser("widget", help="Open optional interactive GTK4 + Libadwaita window")
     add_common(p_widget)
     p_widget.add_argument(
         "--background",
@@ -198,14 +234,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p_status)
     p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
-    p_daemon = sub.add_parser("daemon", help="Run headless background restock scanner & notifier")
+    p_daemon = sub.add_parser("daemon", help="Run headless background restock scanner & notifier (no wallpaper edit)")
     add_common(p_daemon)
     p_daemon.add_argument("--once", action="store_true", help="Run one scan/alert cycle and exit")
 
     p_test = sub.add_parser("test-notify", help="Send a test desktop restock notification")
     add_common(p_test)
 
-    sub.add_parser("quit", help="Quit a running background Maple Pulse widget instance")
+    sub.add_parser("restore-wallpaper", help="Restore your original unmodified GNOME desktop wallpaper")
+    sub.add_parser("quit", help="Quit a running floating Maple Pulse widget window")
     return parser
 
 
@@ -216,10 +253,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = args.command
     if cmd is None:
         has_display = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
-        cmd = "widget" if has_display else "status"
+        cmd = "desktop-bg" if has_display else "status"
 
     if cmd == "quit":
         return _quit_running_widget()
+
+    if cmd == "restore-wallpaper":
+        from .background_hud import restore_original_wallpaper
+
+        restored = restore_original_wallpaper()
+        print(
+            "Restored original GNOME desktop wallpaper."
+            if restored
+            else "Wallpaper is already unmodified (or no backup found)."
+        )
+        return 0
 
     cfg = _apply_common_overrides(PulseConfig.load(), args)
 
@@ -249,7 +297,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if ok else 1
 
     if cmd == "daemon":
-        return _run_daemon(cfg, once=bool(getattr(args, "once", False)))
+        return _run_background_loop(cfg, render_wallpaper=False, once=bool(getattr(args, "once", False)))
+
+    if cmd == "desktop-bg":
+        return _run_background_loop(cfg, render_wallpaper=True, once=bool(getattr(args, "once", False)))
 
     if cmd == "widget":
         try:

@@ -1,12 +1,12 @@
 [Unit]
-Description=Maple Pulse — Costco Gold Maple Leaf Desktop Widget & Restock Notifier
+Description=Maple Pulse — Windowless Desktop-Background Bullion HUD & Restock Notifier
 PartOf=graphical-session.target
 After=graphical-session.target network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/maple-pulse widget --background
+ExecStart=%h/.local/bin/maple-pulse desktop-bg
 Restart=on-failure
 RestartSec=10
 
