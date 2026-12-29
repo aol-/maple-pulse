@@ -20,6 +20,7 @@ from .monitor import (
     evaluate_transition,
     format_spread_summary,
     recommended_interval,
+    update_and_compute_trend,
 )
 from .notifier import Notifier
 from .scanner import scan_once
@@ -66,6 +67,24 @@ def _print_status_table(snap: ScanSnapshot, config: PulseConfig) -> None:
             f"Net     : ${sp.net_price:,.2f} ({config.rewards_pct:g}% rewards{tax_note}) -> "
             f"{sp.net_status} ({n_sign}${abs(sp.net_delta):,.2f} / {n_sign}{abs(sp.net_pct):.2f}%)"
         )
+
+    if snap.trend is not None:
+        tr = snap.trend
+        if tr.price_delta is not None and tr.price_pct is not None and tr.prev_maple_price is not None:
+            p_sign = "+" if tr.price_delta >= 0 else "-"
+            src_note = f" [{tr.prev_maple_source}: ${tr.prev_maple_price:,.2f}]" if tr.prev_maple_source else ""
+            print(
+                f"Price Δ : {tr.price_direction} ({p_sign}${abs(tr.price_delta):,.2f} / "
+                f"{p_sign}{abs(tr.price_pct):.2f}%){src_note}"
+            )
+        if tr.gap_delta_usd is not None and tr.gap_delta_pct_pts is not None:
+            g_sign = "+" if tr.gap_delta_usd >= 0 else "-"
+            gp_sign = "+" if tr.gap_delta_pct_pts >= 0 else "-"
+            src_note = f" [{tr.spot_match_source}]" if tr.spot_match_source else ""
+            print(
+                f"Spot Δ  : {tr.spot_convergence} ({g_sign}${abs(tr.gap_delta_usd):,.2f} / "
+                f"{gp_sign}{abs(tr.gap_delta_pct_pts):.2f}%){src_note}"
+            )
 
     cgi_s = "ERR" if not snap.cgi.ok else ("IN" if snap.cgi.in_stock else "OUT")
     bra_s = "ERR" if not snap.bra.ok else ("IN" if snap.bra.in_stock else "OUT")
@@ -273,6 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if cmd == "status":
         snap = scan_once(cfg)
+        update_and_compute_trend(snap, MonitorState.load(), mutate_state=False)
         if getattr(args, "json", False):
             print(json.dumps(snap.to_dict(), indent=2))
         else:

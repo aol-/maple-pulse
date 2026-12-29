@@ -189,6 +189,73 @@ def _parse_iso_epoch(raw_iso: str) -> float | None:
         return None
 
 
+def _extract_cgi_prev_window(
+    html: str,
+    current_price: float | None,
+) -> tuple[float | None, float | None, str]:
+    """Extract previous stock window (price, signed_premium_pct, date_label) from CGI history list."""
+    list_match = re.search(
+        r'<ol\s+class="restock-event-list[^"]*"[^>]*>(.*?)</ol>',
+        html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not list_match:
+        return None, None, ""
+
+    parsed: list[tuple[float, float | None, str]] = []
+    for li_match in re.finditer(r"<li>(.*?)</li>", list_match.group(1), re.IGNORECASE | re.DOTALL):
+        li = li_match.group(1)
+        p_match = re.search(
+            r'<div\s+class="event-price"[^>]*>\s*\$([0-9,]+\.[0-9]{2})(?:\s*<small\s+class="event-premium"[^>]*>(.*?)</small>)?',
+            li,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not p_match:
+            continue
+        price = _to_float(p_match.group(1))
+        if price is None or price <= 0:
+            continue
+
+        prem_pct: float | None = None
+        if p_match.group(2):
+            prem_txt = html_lib.unescape(re.sub(r"<[^>]+>", "", p_match.group(2))).strip()
+            pm = re.search(r"([+-]?[0-9]+(?:\.[0-9]+)?)\s*%\s*(over|under)?", prem_txt, re.IGNORECASE)
+            if pm:
+                val = _to_float(pm.group(1))
+                if val is not None:
+                    direction = (pm.group(2) or "").lower()
+                    if direction == "under" and val > 0:
+                        val = -val
+                    prem_pct = val
+
+        date_lbl = ""
+        d_match = re.search(
+            r'<time\s+class="event-date"[^>]*>(.*?)</time>',
+            li,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if d_match:
+            d_raw = html_lib.unescape(d_match.group(1))
+            d_clean = re.sub(r"<small[^>]*>", " ", d_raw, flags=re.IGNORECASE)
+            d_clean = re.sub(r"<[^>]+>", "", d_clean)
+            d_clean = re.sub(r"\s+", " ", d_clean).strip()
+            # Shorten "Dec 28, 2026 1:12 PM ET" -> "Dec 28 drop"
+            short_m = re.match(r"([A-Z][a-z]{2}\s+\d{1,2})", d_clean)
+            date_lbl = f"{short_m.group(1)} drop" if short_m else d_clean
+
+        parsed.append((price, prem_pct, date_lbl))
+
+    if len(parsed) < 2:
+        return None, None, ""
+
+    candidates = parsed[1:]
+    if current_price is not None:
+        for price, prem_pct, date_lbl in candidates:
+            if abs(price - current_price) >= 0.01:
+                return price, prem_pct, date_lbl
+    return candidates[0]
+
+
 def parse_cgi_html(html: str, item_id: str = DEFAULT_ITEM_ID) -> SourceReading:
     """Parse https://costcogoldinventory.com/online-inventory/<item_id> HTML."""
     in_stock: bool | None = None
@@ -256,6 +323,8 @@ def parse_cgi_html(html: str, item_id: str = DEFAULT_ITEM_ID) -> SourceReading:
                 2,
             )
 
+    prev_win_price, prev_win_prem, prev_win_label = _extract_cgi_prev_window(html, maple_price)
+
     if in_stock is None and maple_price is None:
         return SourceReading(
             source="CGI",
@@ -276,6 +345,9 @@ def parse_cgi_html(html: str, item_id: str = DEFAULT_ITEM_ID) -> SourceReading:
         checked_epoch=checked_epoch,
         status_text=status_text or ("In stock on Costco.com" if in_stock else "Out of stock"),
         last_drop_summary=last_summary,
+        prev_window_price=prev_win_price,
+        prev_window_premium_pct=prev_win_prem,
+        prev_window_date_label=prev_win_label,
     )
 
 

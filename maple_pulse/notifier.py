@@ -68,7 +68,7 @@ class Notifier:
             n = Notify.Notification.new(event.title, event.body, "com.yuup.MaplePulse")
             urgency = (
                 Notify.Urgency.CRITICAL
-                if event.kind in ("restock", "below_spot")
+                if event.kind in ("restock", "below_spot", "price_drop")
                 else Notify.Urgency.NORMAL
             )
             n.set_urgency(urgency)
@@ -95,7 +95,7 @@ class Notifier:
         cmd = shutil.which("notify-send")
         if not cmd:
             return False
-        urgency = "critical" if event.kind in ("restock", "below_spot") else "normal"
+        urgency = "critical" if event.kind in ("restock", "below_spot", "price_drop") else "normal"
         try:
             subprocess.run(
                 [

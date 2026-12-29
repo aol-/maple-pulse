@@ -292,8 +292,8 @@ def render_hud_on_surface(
     scale_mul = max(0.6, min(2.0, float(config.bg_scale or 1.0)))
     u = (sh / 1080.0) * scale_mul
 
-    card_w = 430.0 * u
-    card_h = 266.0 * u
+    card_w = 450.0 * u
+    card_h = 332.0 * u
     margin_x = 28.0 * u
     margin_top = 48.0 * u  # clears GNOME top bar cleanly
     margin_bottom = 32.0 * u
@@ -499,9 +499,71 @@ def render_hud_on_surface(
             pad_x=9.0 * u, pad_y=3.5 * u, radius=6.0 * u, border_w=1.0 * u, family="Monospace",
         )
 
+    # 3b. Price Movement & Spot Proximity vs. Previous Data Match
+    div_y = cy + 201.0 * u
+    cr.set_source_rgba(0.16, 0.28, 0.22, 0.85)
+    cr.set_line_width(1.0 * u)
+    cr.move_to(ix, div_y)
+    cr.line_to(ir, div_y)
+    cr.stroke()
+
+    t1_y = cy + 208.0 * u
+    t2_y = cy + 236.0 * u
+    tr = snap.trend
+
+    if tr is not None and tr.prev_maple_price is not None:
+        p_lbl = f"Price vs. Prev (${tr.prev_maple_price:,.2f})"
+    else:
+        p_lbl = "Price vs. Previous Match"
+    _draw_text(cr, p_lbl, ix, t1_y + 4.0 * u, 10.6 * u, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+    _draw_text(cr, "Spot Gap vs. Prev Match", ix, t2_y + 4.0 * u, 10.6 * u, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+
+    if tr is not None and tr.price_delta is not None and tr.price_pct is not None:
+        if tr.price_direction == "DECREASED":
+            p_colors = _verdict_colors("BELOW SPOT")
+            p_pill = f"▼ DECREASED  -${abs(tr.price_delta):,.2f} (-{abs(tr.price_pct):.2f}%)"
+        elif tr.price_direction == "INCREASED":
+            p_colors = _verdict_colors("ABOVE SPOT")
+            p_pill = f"▲ INCREASED  +${abs(tr.price_delta):,.2f} (+{abs(tr.price_pct):.2f}%)"
+        else:
+            p_colors = _verdict_colors("AT SPOT")
+            p_pill = "● UNCHANGED  $0.00 (0.00%)"
+        _draw_pill(
+            cr, p_pill, ir, t1_y, 10.2 * u, *p_colors,
+            pad_x=9.0 * u, pad_y=3.2 * u, radius=6.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+    else:
+        _draw_pill(
+            cr, "● BASELINE RECORDED", ir, t1_y, 10.2 * u, *_verdict_colors("AT SPOT"),
+            pad_x=9.0 * u, pad_y=3.2 * u, radius=6.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+
+    if tr is not None and tr.gap_delta_usd is not None and tr.gap_delta_pct_pts is not None:
+        g_sgn = "+" if tr.gap_delta_usd >= 0 else "-"
+        gp_sgn = "+" if tr.gap_delta_pct_pts >= 0 else "-"
+        if tr.spot_convergence in ("CLOSER TO SPOT", "DEEPER BELOW SPOT"):
+            g_colors = _verdict_colors("BELOW SPOT")
+            g_label = "CLOSER TO SPOT" if tr.spot_convergence == "CLOSER TO SPOT" else "DEEPER BELOW"
+            g_pill = f"▼ {g_label}  {g_sgn}${abs(tr.gap_delta_usd):,.2f} ({gp_sgn}{abs(tr.gap_delta_pct_pts):.2f}%)"
+        elif tr.spot_convergence == "FURTHER FROM SPOT":
+            g_colors = _verdict_colors("ABOVE SPOT")
+            g_pill = f"▲ FURTHER  {g_sgn}${abs(tr.gap_delta_usd):,.2f} ({gp_sgn}{abs(tr.gap_delta_pct_pts):.2f}%)"
+        else:
+            g_colors = _verdict_colors("AT SPOT")
+            g_pill = "● GAP STEADY  $0.00 (0.00%)"
+        _draw_pill(
+            cr, g_pill, ir, t2_y, 10.2 * u, *g_colors,
+            pad_x=9.0 * u, pad_y=3.2 * u, radius=6.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+    else:
+        _draw_pill(
+            cr, "● AWAITING NEXT MATCH", ir, t2_y, 10.2 * u, *_verdict_colors("AT SPOT"),
+            pad_x=9.0 * u, pad_y=3.2 * u, radius=6.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+
     # 4. Center-zero Spot Spread Gauge
-    g_label_y = cy + 201.0 * u
-    bar_y = cy + 216.0 * u
+    g_label_y = cy + 267.0 * u
+    bar_y = cy + 282.0 * u
     bar_h = 9.0 * u
     mid_x = ix + iw / 2.0
 
@@ -537,6 +599,19 @@ def render_hud_on_surface(
         sx = _px(snap.spread.sticker_pct)
         show_net = config.rewards_pct > 0 or config.tax_pct > 0
         nx = _px(snap.spread.net_pct) if show_net else None
+
+        # Previous match ghost marker on sticker spread
+        if tr is not None and tr.prev_sticker_pct is not None and abs(tr.prev_sticker_pct - snap.spread.sticker_pct) >= 0.01:
+            px_prev = _px(tr.prev_sticker_pct)
+            cr.set_source_rgba(0.85, 0.90, 0.87, 0.40)
+            cr.set_line_width(1.4 * u)
+            cr.move_to(px_prev, bar_y + bar_h / 2.0)
+            cr.line_to(sx, bar_y + bar_h / 2.0)
+            cr.stroke()
+            cr.arc(px_prev, bar_y + bar_h / 2.0, 4.0 * u, 0.0, 2.0 * math.pi)
+            cr.set_source_rgba(0.92, 0.95, 0.93, 0.55)
+            cr.set_line_width(1.3 * u)
+            cr.stroke()
 
         if nx is not None:
             cr.set_source_rgba(0.45, 0.85, 0.70, 0.65)

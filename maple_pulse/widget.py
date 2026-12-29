@@ -234,6 +234,7 @@ class SpreadGauge(Gtk.DrawingArea):
         self.set_hexpand(True)
         self._sticker_pct: float | None = None
         self._net_pct: float | None = None
+        self._prev_sticker_pct: float | None = None
         self._show_net: bool = True
         self.set_draw_func(self._on_draw)
 
@@ -242,9 +243,11 @@ class SpreadGauge(Gtk.DrawingArea):
         sticker_pct: float | None,
         net_pct: float | None,
         show_net: bool = True,
+        prev_sticker_pct: float | None = None,
     ) -> None:
         self._sticker_pct = sticker_pct
         self._net_pct = net_pct
+        self._prev_sticker_pct = prev_sticker_pct
         self._show_net = show_net
         self.queue_draw()
 
@@ -304,6 +307,19 @@ class SpreadGauge(Gtk.DrawingArea):
                 else None
             )
 
+            # Previous match ghost marker on sticker spread
+            if self._prev_sticker_pct is not None and abs(self._prev_sticker_pct - self._sticker_pct) >= 0.01:
+                px_prev = self._pct_to_x(self._prev_sticker_pct, pad_x, track_w)
+                cr.set_source_rgba(0.85, 0.90, 0.87, 0.40)
+                cr.set_line_width(1.4)
+                cr.move_to(px_prev, bar_y + bar_h / 2.0)
+                cr.line_to(sx, bar_y + bar_h / 2.0)
+                cr.stroke()
+                cr.arc(px_prev, bar_y + bar_h / 2.0, 4.0, 0, 2 * math.pi)
+                cr.set_source_rgba(0.92, 0.95, 0.93, 0.55)
+                cr.set_line_width(1.3)
+                cr.stroke()
+
             # Connecting bar between Net and Sticker to visualize reward shift
             if nx is not None:
                 cr.set_source_rgba(0.45, 0.85, 0.70, 0.55)
@@ -341,7 +357,7 @@ class MaplePulseWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="Maple Pulse")
         self._app = app
         self.add_css_class("maple-window")
-        self.set_default_size(420, 480)
+        self.set_default_size(440, 560)
         self.set_resizable(True)
         if app.background:
             self.set_hide_on_close(True)
@@ -537,6 +553,32 @@ class MaplePulseWindow(Adw.ApplicationWindow):
         net_row.append(self._net_row_lbl)
         net_row.append(self._net_verdict_lbl)
         verdict_card.append(net_row)
+
+        verdict_card.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        # Row 3: Maple Price Change vs. Previous Data Match / Drop
+        price_trend_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._price_trend_row_lbl = Gtk.Label(label="Price vs. Prev Match")
+        self._price_trend_row_lbl.set_xalign(0.0)
+        self._price_trend_row_lbl.set_hexpand(True)
+        self._price_trend_row_lbl.add_css_class("verdict-row-label")
+        self._price_trend_verdict_lbl = Gtk.Label(label="—")
+        self._price_trend_verdict_lbl.add_css_class("verdict-at")
+        price_trend_row.append(self._price_trend_row_lbl)
+        price_trend_row.append(self._price_trend_verdict_lbl)
+        verdict_card.append(price_trend_row)
+
+        # Row 4: Distance to Spot vs. Previous Data Match
+        spot_gap_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._spot_gap_row_lbl = Gtk.Label(label="Spot Gap vs. Prev Match")
+        self._spot_gap_row_lbl.set_xalign(0.0)
+        self._spot_gap_row_lbl.set_hexpand(True)
+        self._spot_gap_row_lbl.add_css_class("verdict-row-label")
+        self._spot_gap_verdict_lbl = Gtk.Label(label="—")
+        self._spot_gap_verdict_lbl.add_css_class("verdict-at")
+        spot_gap_row.append(self._spot_gap_row_lbl)
+        spot_gap_row.append(self._spot_gap_verdict_lbl)
+        verdict_card.append(spot_gap_row)
 
         # Visual spread gauge
         self._gauge = SpreadGauge()
@@ -764,10 +806,12 @@ class MaplePulseWindow(Adw.ApplicationWindow):
                 f"{n_arrow} {sp.net_status}  {n_sign}${abs(sp.net_delta):,.2f} ({n_sign}{abs(sp.net_pct):.2f}%)"
             )
             self._set_verdict_style(self._net_verdict_lbl, sp.net_status)
+            prev_sp = snap.trend.prev_sticker_pct if snap.trend else None
             self._gauge.set_values(
                 sticker_pct=sp.sticker_pct,
                 net_pct=sp.net_pct,
                 show_net=(config.rewards_pct > 0 or config.tax_pct > 0),
+                prev_sticker_pct=prev_sp,
             )
         else:
             self._maple_net_sub_lbl.set_label("Net after rewards: —")
@@ -775,7 +819,53 @@ class MaplePulseWindow(Adw.ApplicationWindow):
             self._net_verdict_lbl.set_label("—")
             self._set_verdict_style(self._sticker_verdict_lbl, "AT SPOT")
             self._set_verdict_style(self._net_verdict_lbl, "AT SPOT")
-            self._gauge.set_values(None, None, False)
+            self._gauge.set_values(None, None, False, None)
+
+        # Price movement & Spot proximity rows
+        tr = snap.trend
+        if tr is not None and tr.prev_maple_price is not None:
+            self._price_trend_row_lbl.set_label(f"Price vs. Prev (${tr.prev_maple_price:,.2f})")
+        else:
+            self._price_trend_row_lbl.set_label("Price vs. Prev Match")
+
+        if tr is not None and tr.price_delta is not None and tr.price_pct is not None:
+            if tr.price_direction == "DECREASED":
+                self._price_trend_verdict_lbl.set_label(
+                    f"▼ DECREASED  -${abs(tr.price_delta):,.2f} (-{abs(tr.price_pct):.2f}%)"
+                )
+                self._set_verdict_style(self._price_trend_verdict_lbl, "BELOW SPOT")
+            elif tr.price_direction == "INCREASED":
+                self._price_trend_verdict_lbl.set_label(
+                    f"▲ INCREASED  +${abs(tr.price_delta):,.2f} (+{abs(tr.price_pct):.2f}%)"
+                )
+                self._set_verdict_style(self._price_trend_verdict_lbl, "ABOVE SPOT")
+            else:
+                self._price_trend_verdict_lbl.set_label("● UNCHANGED  $0.00 (0.00%)")
+                self._set_verdict_style(self._price_trend_verdict_lbl, "AT SPOT")
+        else:
+            self._price_trend_verdict_lbl.set_label("● BASELINE RECORDED")
+            self._set_verdict_style(self._price_trend_verdict_lbl, "AT SPOT")
+
+        if tr is not None and tr.gap_delta_usd is not None and tr.gap_delta_pct_pts is not None:
+            g_sgn = "+" if tr.gap_delta_usd >= 0 else "-"
+            gp_sgn = "+" if tr.gap_delta_pct_pts >= 0 else "-"
+            if tr.spot_convergence in ("CLOSER TO SPOT", "DEEPER BELOW SPOT"):
+                lbl = "CLOSER TO SPOT" if tr.spot_convergence == "CLOSER TO SPOT" else "DEEPER BELOW"
+                self._spot_gap_verdict_lbl.set_label(
+                    f"▼ {lbl}  {g_sgn}${abs(tr.gap_delta_usd):,.2f} ({gp_sgn}{abs(tr.gap_delta_pct_pts):.2f}%)"
+                )
+                self._set_verdict_style(self._spot_gap_verdict_lbl, "BELOW SPOT")
+            elif tr.spot_convergence == "FURTHER FROM SPOT":
+                self._spot_gap_verdict_lbl.set_label(
+                    f"▲ FURTHER  {g_sgn}${abs(tr.gap_delta_usd):,.2f} ({gp_sgn}{abs(tr.gap_delta_pct_pts):.2f}%)"
+                )
+                self._set_verdict_style(self._spot_gap_verdict_lbl, "ABOVE SPOT")
+            else:
+                self._spot_gap_verdict_lbl.set_label("● GAP STEADY  $0.00 (0.00%)")
+                self._set_verdict_style(self._spot_gap_verdict_lbl, "AT SPOT")
+        else:
+            self._spot_gap_verdict_lbl.set_label("● AWAITING NEXT MATCH")
+            self._set_verdict_style(self._spot_gap_verdict_lbl, "AT SPOT")
 
         # Sources telemetry footer
         cgi_tag = "ERR" if not snap.cgi.ok else ("IN" if snap.cgi.in_stock else "OUT")

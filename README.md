@@ -8,16 +8,14 @@ Built for GNOME 50/51+ Wayland desktops with zero third-party PyPI dependencies.
 
 - **Integrated Desktop-Background HUD (`desktop-bg`, Default):** Composites a crisp 4K Cairo + PangoCairo glass-obsidian bullion card directly onto your GNOME desktop wallpaper (`org.gnome.desktop.background`) — **zero floating window**, **zero Alt+Tab / Overview entry**, **zero focus stealing**, and **zero logout required**. Automatically preserves and tracks your original wallpaper (even if you change wallpapers in GNOME Settings) and restores it cleanly via `maple-pulse restore-wallpaper`.
 - **Compliant Dual-Source Stock Scanner:** Polls two independent public `HTTP 200` inventory trackers concurrently (`Costco Gold Inventory` 30-second JSON-LD feed + `Bullion Restock Alerts` live `status.json`), resolving cross-source disagreements by newest scan timestamp and **never** scraping or challenging Kasada-protected `costco.com` endpoints.
-- **Live Gold Spot & Above/Below Verdict:** Displays real-time 1 troy oz `XAU/USD` spot price (with daily `%` change and `Coinbase PAXG-USD` fallback) alongside explicit **`ABOVE SPOT`** / **`BELOW SPOT`** badges and a center-zero visual spread gauge for **both**:
-  - **Costco Sticker Price vs. Spot**
-  - **Net Effective Cost vs. Spot** with configurable rewards cashback (`--rewards-pct`, default `4.0%`, or 1-click `0%` / `2%` / `4%` presets in optional `widget` mode) and optional state sales tax `%`.
-- **Instant Restock & Below-Spot Notifications:** Fires critical desktop notifications (`libnotify` / `notify-send`) with a one-click **`Open Costco 4201073060`** action, optional audio chime (`canberra-gtk-play`), and optional Discord/Slack webhooks (`--webhook-url` or `MAPLE_PULSE_WEBHOOK_URL`).
+- **Live Gold Spot, Above/Below Verdict & Previous-Match Trend:** Displays real-time 1 troy oz `XAU/USD` spot price alongside explicit **`ABOVE SPOT`** / **`BELOW SPOT`** badges, **`PRICE DECREASED` / `INCREASED`** tracking vs. the previous Costco drop/scan, and **`CLOSER TO SPOT` / `FURTHER FROM SPOT`** spread-convergence badges with a center-zero visual gauge (including a previous-match ghost marker) for both sticker price and net cost (`0%` / `2%` / `4%` + optional state tax `%`).
+- **Instant Restock, Price-Drop & Below-Spot Notifications:** Fires critical desktop notifications (`libnotify` / `notify-send`) with a one-click **`Open Costco 4201073060`** action on restocks, live Costco price cuts, or net-below-spot flips, plus optional audio chime (`canberra-gtk-play`) and Discord/Slack webhooks (`--webhook-url` or `MAPLE_PULSE_WEBHOOK_URL`).
 - **Adaptive Peak & Drip-Watch Cadence:** Tightens scan cadence automatically during Costco's `11:00 AM–2:00 PM ET` peak restock window (`45s`) and switches to `30s` **Drip Watch** for 20 minutes right after a sellout to catch abandoned-cart releases.
 
 ## Quick Start
 
 ```bash
-curl -fsSL https://labs.yuup.com/maple-pulse-v1.1.0.tar.gz | tar -xz
+curl -fsSL https://labs.yuup.com/maple-pulse-v1.2.0.tar.gz | tar -xz
 cd maple-pulse && ./install.sh
 ```
 

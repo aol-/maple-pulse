@@ -17,6 +17,7 @@ from maple_pulse.monitor import (
     evaluate_transition,
     is_in_drip_watch,
     recommended_interval,
+    update_and_compute_trend,
 )
 from maple_pulse.scanner import merge_readings, parse_bra_payload, parse_cgi_html
 
@@ -29,6 +30,10 @@ SAMPLE_CGI_INSTOCK = """
 <div class="status-line"><span class="stock-status available">In stock on Costco.com</span><time class="timestamp" datetime="2026-12-29T20:14:33Z">Checked Dec 29, 3:14 PM ET</time></div>
 <strong class="main-price">$3,659.99</strong>
 <div class="best-window-facts"><span><strong>Costco price</strong><small>$118.91 (&#x2B;3.4%) over spot today</small></span></div>
+<ol class="restock-event-list dated">
+  <li><time class="event-date" datetime="2026-12-29T18:17:01Z">Dec 29, 2026<small>1:17 PM ET</small></time><div class="event-story"><strong>Still available</strong></div><div class="event-price">$3,659.99<small class="event-premium">&#x2B;3.1% over spot</small></div></li>
+  <li><time class="event-date" datetime="2026-12-28T18:12:27Z">Dec 28, 2026<small>1:12 PM ET</small></time><div class="event-story"><strong>Available 4h 17m</strong></div><div class="event-price">$3,689.99<small class="event-premium">&#x2B;2.9% over spot</small></div></li>
+</ol>
 </body></html>
 """
 
@@ -114,6 +119,9 @@ class ParserAndMergeTests(unittest.TestCase):
         self.assertAlmostEqual(rd.maple_price or 0, 3659.99, places=2)
         self.assertAlmostEqual(rd.spot_price or 0, 3541.08, places=2)
         self.assertIsNotNone(rd.checked_epoch)
+        self.assertAlmostEqual(rd.prev_window_price or 0, 3689.99, places=2)
+        self.assertAlmostEqual(rd.prev_window_premium_pct or 0, 2.9, places=2)
+        self.assertEqual(rd.prev_window_date_label, "Dec 28 drop")
 
     def test_parse_cgi_oos(self) -> None:
         rd = parse_cgi_html(SAMPLE_CGI_OOS, item_id="2135824")
@@ -282,6 +290,83 @@ class CliStatusTests(unittest.TestCase):
         self.assertTrue(parsed["in_stock"])
         self.assertEqual(parsed["spread"]["sticker_status"], "ABOVE SPOT")
         self.assertEqual(parsed["spread"]["net_status"], "BELOW SPOT")
+        self.assertIn("trend", parsed)
+        self.assertEqual(parsed["trend"]["price_direction"], "DECREASED")
+
+
+class TrendAndPriceDropTests(unittest.TestCase):
+    def _make_snap(
+        self,
+        maple_price: float,
+        spot_price: float,
+        in_stock: bool = True,
+        ts: float = 1000.0,
+    ) -> ScanSnapshot:
+        cfg = PulseConfig()
+        spread = compute_spread(maple_price, spot_price, cfg.rewards_pct, cfg.tax_pct)
+        return ScanSnapshot(
+            timestamp_epoch=ts,
+            in_stock=in_stock,
+            status_headline="In stock" if in_stock else "Out of stock",
+            in_stock_since_epoch=900.0 if in_stock else None,
+            last_drop_summary="",
+            maple_price=maple_price,
+            price_is_live=in_stock,
+            spot_price=spot_price,
+            spot_change_pct=0.0,
+            spot_source="BRA",
+            spread=spread,
+            cgi=SourceReading(source="CGI", ok=True, in_stock=in_stock, maple_price=maple_price),
+            bra=SourceReading(source="BRA", ok=True, in_stock=in_stock, spot_price=spot_price),
+        )
+
+    def test_price_decrease_closer_to_spot_and_duplicate_poll_preservation(self) -> None:
+        cfg = PulseConfig()
+        st = MonitorState(was_in_stock=True)
+
+        # Baseline scan: $3,689.99 vs $3,550.00 spot (gap $139.99)
+        s1 = self._make_snap(3689.99, 3550.00, ts=1000.0)
+        evaluate_transition(s1, st, cfg)
+
+        # Price drops -$30.00 to $3,659.99 while spot holds $3,550.00 (gap $109.99 -> -$30 closer!)
+        s2 = self._make_snap(3659.99, 3550.00, ts=1090.0)
+        ev2 = evaluate_transition(s2, st, cfg)
+        self.assertEqual(len(ev2), 1)
+        self.assertEqual(ev2[0].kind, "price_drop")
+        self.assertIn("CLOSER TO SPOT", ev2[0].title)
+        self.assertIsNotNone(s2.trend)
+        self.assertEqual(s2.trend.price_direction, "DECREASED")
+        self.assertAlmostEqual(s2.trend.price_delta or 0, -30.0, places=2)
+        self.assertEqual(s2.trend.spot_convergence, "CLOSER TO SPOT")
+        self.assertAlmostEqual(s2.trend.gap_delta_usd or 0, -30.0, places=2)
+
+        # Identical cached poll must NOT wipe out prev_match_*
+        s2_dup = self._make_snap(3659.99, 3550.00, ts=1120.0)
+        ev_dup = evaluate_transition(s2_dup, st, cfg)
+        self.assertEqual(ev_dup, [])
+        self.assertEqual(s2_dup.trend.price_direction, "DECREASED")
+        self.assertEqual(s2_dup.trend.spot_convergence, "CLOSER TO SPOT")
+
+        # Next distinct match: price increases +$20.00 while spot drops $10 -> FURTHER FROM SPOT (+$30)
+        s3 = self._make_snap(3679.99, 3540.00, ts=1200.0)
+        ev3 = evaluate_transition(s3, st, cfg)
+        self.assertEqual(ev3, [])
+        self.assertEqual(s3.trend.price_direction, "INCREASED")
+        self.assertAlmostEqual(s3.trend.price_delta or 0, 20.0, places=2)
+        self.assertEqual(s3.trend.spot_convergence, "FURTHER FROM SPOT")
+        self.assertAlmostEqual(s3.trend.gap_delta_usd or 0, 30.0, places=2)
+
+    def test_spot_rise_moves_steady_maple_closer_to_spot(self) -> None:
+        st = MonitorState()
+        s1 = self._make_snap(3659.99, 3540.00, ts=1000.0)
+        update_and_compute_trend(s1, st, mutate_state=True)
+        # Spot rises +$15 -> Maple is $15 closer to spot even though sticker held steady
+        s2 = self._make_snap(3659.99, 3555.00, ts=1090.0)
+        tr = update_and_compute_trend(s2, st, mutate_state=True)
+        self.assertIsNotNone(tr)
+        self.assertEqual(tr.price_direction, "UNCHANGED")
+        self.assertEqual(tr.spot_convergence, "CLOSER TO SPOT")
+        self.assertAlmostEqual(tr.gap_delta_usd or 0, -15.0, places=2)
 
 
 class BackgroundHudTests(unittest.TestCase):
