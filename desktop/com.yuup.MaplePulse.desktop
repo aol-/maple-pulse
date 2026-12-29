@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Maple Pulse
+GenericName=Costco Gold Maple Leaf Stock & Spot Widget
+Comment=Scans Costco 2027 1 oz Gold Maple Leaf stock, shows live XAU/USD spot spread (above/below), and notifies on restocks
+Exec=%h/.local/bin/maple-pulse widget --background
+Icon=com.yuup.MaplePulse
+Terminal=false
+Categories=Utility;Finance;
+Keywords=gold;maple;costco;spot;bullion;stock;alert;widget;
+StartupNotify=true
+StartupWMClass=com.yuup.MaplePulse

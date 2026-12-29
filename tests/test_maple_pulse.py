@@ -1,0 +1,288 @@
+"""Unit tests for Maple Pulse scanner, spread math, state machine, and CLI."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from maple_pulse.cli import main as cli_main
+from maple_pulse.models import PulseConfig, ScanSnapshot, SourceReading, compute_spread
+from maple_pulse.monitor import (
+    MonitorState,
+    evaluate_transition,
+    is_in_drip_watch,
+    recommended_interval,
+)
+from maple_pulse.scanner import merge_readings, parse_bra_payload, parse_cgi_html
+
+
+SAMPLE_CGI_INSTOCK = """
+<html><head>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[{"@type":"Product","name":"1 oz Gold Coin 2027 Royal Canadian Mint Maple Leaf","sku":"2135824","offers":{"@type":"Offer","price":"3659.99","priceCurrency":"USD","availability":"https://schema.org/InStock"}}]}
+</script></head><body>
+<div class="status-line"><span class="stock-status available">In stock on Costco.com</span><time class="timestamp" datetime="2026-12-29T20:14:33Z">Checked Dec 29, 3:14 PM ET</time></div>
+<strong class="main-price">$3,659.99</strong>
+<div class="best-window-facts"><span><strong>Costco price</strong><small>$118.91 (&#x2B;3.4%) over spot today</small></span></div>
+</body></html>
+"""
+
+SAMPLE_CGI_OOS = """
+<html><head>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[{"@type":"Product","name":"1 oz Gold Coin 2027 Royal Canadian Mint Maple Leaf","sku":"2135824","offers":{"@type":"Offer","price":"3659.99","priceCurrency":"USD","availability":"https://schema.org/OutOfStock"}}]}
+</script></head><body>
+<div class="status-line"><span class="stock-status unavailable">Out of stock since Dec 29, 2026</span><time class="timestamp" datetime="2026-12-29T21:10:00Z">Checked Dec 29, 4:10 PM ET</time></div>
+<strong class="main-price">$3,659.99</strong>
+</body></html>
+"""
+
+SAMPLE_BRA_INSTOCK = {
+    "checked": 1798575257,
+    "spot": {"gold": 3541.87, "silver": 41.11, "gold_chg": -1.4, "silver_chg": -1.77},
+    "in_stock": [
+        {
+            "name": "US Silver Maple Leaf Coin",
+            "url": "https://www.costco.com/p/-/2133684",
+            "metal": "silver",
+            "since": 1798567937,
+        },
+        {
+            "name": "1 oz 2027 Royal Canadian Mint Canadian Maple Leaf Silver Coin, 25-count",
+            "url": "https://www.costco.com/p/-/1-oz-2027-royal-canadian-mint-canadian-maple-leaf-silver-coin-25-count/4201070859",
+            "metal": "silver",
+            "since": 1798568051,
+        },
+        {
+            "name": "US 1 oz Gold Maple Leaf 2027 (2)",
+            "url": "https://www.costco.com/p/-/2135824",
+            "metal": "gold",
+            "since": 1798567959,
+        },
+        {
+            "name": "1 oz Gold Coin 2027 Royal Canadian Mint Maple Leaf",
+            "url": "https://www.costco.com/p/-/1-oz--gold-coin-2027-royal-canadian-mint-maple-leaf/4201073060",
+            "metal": "gold",
+            "since": 1798568299,
+        },
+    ],
+    "last_by_name": {
+        "1 oz Gold Coin 2027 Royal Canadian Mint Maple Leaf": {
+            "name": "1 oz Gold Coin 2027 Royal Canadian Mint Maple Leaf",
+            "when": "Dec 28, 1:23 PM",
+            "lasted": "4h 8m",
+        }
+    },
+}
+
+
+class SpreadMathTests(unittest.TestCase):
+    def test_sticker_above_and_net_below_spot(self) -> None:
+        verdict = compute_spread(maple_price=3659.99, spot_price=3541.87, rewards_pct=4.0, tax_pct=0.0)
+        self.assertEqual(verdict.sticker_status, "ABOVE SPOT")
+        self.assertAlmostEqual(verdict.sticker_delta, 118.12, places=2)
+        self.assertAlmostEqual(verdict.net_price, 3513.59, places=2)
+        self.assertEqual(verdict.net_status, "BELOW SPOT")
+        self.assertLess(verdict.net_delta, 0.0)
+
+    def test_both_below_spot_when_spot_surges(self) -> None:
+        verdict = compute_spread(maple_price=3659.99, spot_price=3700.00, rewards_pct=2.0, tax_pct=0.0)
+        self.assertEqual(verdict.sticker_status, "BELOW SPOT")
+        self.assertEqual(verdict.net_status, "BELOW SPOT")
+
+    def test_tax_pushes_net_above_spot(self) -> None:
+        verdict = compute_spread(maple_price=3659.99, spot_price=3541.87, rewards_pct=4.0, tax_pct=6.5)
+        self.assertEqual(verdict.net_status, "ABOVE SPOT")
+        self.assertGreater(verdict.net_price, 3700.0)
+
+    def test_at_spot_classification(self) -> None:
+        verdict = compute_spread(maple_price=3500.00, spot_price=3500.00, rewards_pct=0.0, tax_pct=0.0)
+        self.assertEqual(verdict.sticker_status, "AT SPOT")
+        self.assertEqual(verdict.net_status, "AT SPOT")
+
+
+class ParserAndMergeTests(unittest.TestCase):
+    def test_parse_cgi_instock_and_implied_spot(self) -> None:
+        rd = parse_cgi_html(SAMPLE_CGI_INSTOCK, item_id="2135824")
+        self.assertTrue(rd.ok)
+        self.assertTrue(rd.in_stock)
+        self.assertAlmostEqual(rd.maple_price or 0, 3659.99, places=2)
+        self.assertAlmostEqual(rd.spot_price or 0, 3541.08, places=2)
+        self.assertIsNotNone(rd.checked_epoch)
+
+    def test_parse_cgi_oos(self) -> None:
+        rd = parse_cgi_html(SAMPLE_CGI_OOS, item_id="2135824")
+        self.assertTrue(rd.ok)
+        self.assertFalse(rd.in_stock)
+        self.assertAlmostEqual(rd.maple_price or 0, 3659.99, places=2)
+        self.assertIn("Out of stock", rd.status_text)
+
+    def test_parse_bra_matches_gold_and_ignores_silver(self) -> None:
+        rd = parse_bra_payload(SAMPLE_BRA_INSTOCK)
+        self.assertTrue(rd.ok)
+        self.assertTrue(rd.in_stock)
+        self.assertEqual(rd.in_stock_since_epoch, 1798567959)
+        self.assertAlmostEqual(rd.spot_price or 0, 3541.87, places=2)
+        self.assertAlmostEqual(rd.spot_change_pct or 0, -1.4, places=2)
+        self.assertIn("Dec 28, 1:23 PM ET", rd.last_drop_summary)
+
+        silver_only = dict(SAMPLE_BRA_INSTOCK)
+        silver_only["in_stock"] = [
+            item for item in SAMPLE_BRA_INSTOCK["in_stock"] if item["metal"] == "silver"
+        ]
+        rd_oos = parse_bra_payload(silver_only)
+        self.assertTrue(rd_oos.ok)
+        self.assertFalse(rd_oos.in_stock)
+
+    def test_merge_prefers_newer_timestamp_on_disagreement(self) -> None:
+        cfg = PulseConfig()
+        # CGI checked later and saw OutOfStock while BRA is older and still says InStock
+        cgi_newer_oos = SourceReading(
+            source="CGI", ok=True, in_stock=False, maple_price=3659.99, checked_epoch=2000.0
+        )
+        bra_older_in = SourceReading(
+            source="BRA", ok=True, in_stock=True, spot_price=3540.0, checked_epoch=1900.0
+        )
+        snap = merge_readings(cgi_newer_oos, bra_older_in, cfg, now_epoch=2005.0)
+        self.assertFalse(snap.in_stock)
+
+        # Now BRA checked later and saw a brand-new drop
+        bra_newer_in = SourceReading(
+            source="BRA", ok=True, in_stock=True, spot_price=3540.0, checked_epoch=2100.0
+        )
+        snap2 = merge_readings(cgi_newer_oos, bra_newer_in, cfg, now_epoch=2105.0)
+        self.assertTrue(snap2.in_stock)
+
+    def test_merge_uses_fallback_spot_when_both_missing_spot(self) -> None:
+        cfg = PulseConfig()
+        cgi = SourceReading(source="CGI", ok=True, in_stock=True, maple_price=3659.99)
+        bra = SourceReading(source="BRA", ok=False, error="timeout")
+        snap = merge_readings(
+            cgi,
+            bra,
+            cfg,
+            fallback_spot_fn=lambda: (3525.50, "Coinbase PAXG-USD (proxy)"),
+            now_epoch=3000.0,
+        )
+        self.assertAlmostEqual(snap.spot_price or 0, 3525.50, places=2)
+        self.assertEqual(snap.spot_source, "Coinbase PAXG-USD (proxy)")
+        self.assertIsNotNone(snap.spread)
+        self.assertEqual(snap.spread.net_status, "BELOW SPOT")
+
+
+class MonitorStateMachineTests(unittest.TestCase):
+    def _make_snap(
+        self,
+        in_stock: bool,
+        ts: float,
+        since: float | None = None,
+        maple_price: float = 3659.99,
+        spot_price: float = 3541.87,
+    ) -> ScanSnapshot:
+        cfg = PulseConfig()
+        spread = compute_spread(maple_price, spot_price, cfg.rewards_pct, cfg.tax_pct)
+        return ScanSnapshot(
+            timestamp_epoch=ts,
+            in_stock=in_stock,
+            status_headline="In stock" if in_stock else "Out of stock",
+            in_stock_since_epoch=since,
+            last_drop_summary="",
+            maple_price=maple_price,
+            price_is_live=in_stock,
+            spot_price=spot_price,
+            spot_change_pct=-1.0,
+            spot_source="BRA",
+            spread=spread,
+            cgi=SourceReading(source="CGI", ok=True, in_stock=in_stock, maple_price=maple_price),
+            bra=SourceReading(source="BRA", ok=True, in_stock=in_stock, spot_price=spot_price),
+        )
+
+    def test_initial_instock_dedup_sellout_drip_and_redrop(self) -> None:
+        cfg = PulseConfig()
+        st = MonitorState()
+
+        # 1. Startup while already in stock fires once
+        s1 = self._make_snap(True, ts=1000.0, since=900.0)
+        ev1 = evaluate_transition(s1, st, cfg)
+        self.assertEqual(len(ev1), 1)
+        self.assertEqual(ev1[0].kind, "restock")
+        self.assertFalse(ev1[0].is_drip)
+
+        # 2. Next poll same window does NOT re-fire
+        s2 = self._make_snap(True, ts=1045.0, since=900.0)
+        self.assertEqual(evaluate_transition(s2, st, cfg), [])
+
+        # 3. Simulated restart in same window does NOT re-fire (window key persisted)
+        restarted = MonitorState(last_alerted_window_key=st.last_alerted_window_key)
+        self.assertEqual(evaluate_transition(s2, restarted, cfg), [])
+
+        # 4. Sellout activates 20-minute drip watch
+        s3 = self._make_snap(False, ts=1200.0)
+        self.assertEqual(evaluate_transition(s3, st, cfg), [])
+        drip_active, rem = is_in_drip_watch(1300.0, st, cfg)
+        self.assertTrue(drip_active)
+        self.assertEqual(rem, 1100)
+
+        # 5. Re-stock inside drip window fires DRIP RESTOCK
+        s4 = self._make_snap(True, ts=1500.0, since=1495.0)
+        ev4 = evaluate_transition(s4, st, cfg)
+        self.assertEqual(len(ev4), 1)
+        self.assertTrue(ev4[0].is_drip)
+        self.assertIn("DRIP RESTOCK", ev4[0].title)
+
+    def test_recommended_interval_peak_and_standard_et(self) -> None:
+        cfg = PulseConfig(interval_sec=90, peak_interval_sec=45, drip_interval_sec=30)
+        st = MonitorState(was_in_stock=False)
+        # 18:30 UTC in December = 1:30 PM EST (inside 11 AM–2 PM ET peak)
+        peak_dt = datetime(2026, 12, 29, 18, 30, tzinfo=timezone.utc)
+        sec, mode = recommended_interval(peak_dt, st, cfg)
+        self.assertEqual(sec, 45)
+        self.assertIn("PEAK", mode)
+
+        # 21:30 UTC in December = 4:30 PM EST (outside peak)
+        std_dt = datetime(2026, 12, 29, 21, 30, tzinfo=timezone.utc)
+        sec2, mode2 = recommended_interval(std_dt, st, cfg)
+        self.assertEqual(sec2, 90)
+        self.assertEqual(mode2, "STANDARD")
+
+    def test_state_and_config_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "config.json"
+            st_p = Path(tmp) / "state.json"
+            cfg = PulseConfig(rewards_pct=2.0, tax_pct=5.5, sound_enabled=False)
+            cfg.save(cfg_p)
+            loaded_cfg = PulseConfig.load(cfg_p)
+            self.assertEqual(loaded_cfg.rewards_pct, 2.0)
+            self.assertEqual(loaded_cfg.tax_pct, 5.5)
+            self.assertFalse(loaded_cfg.sound_enabled)
+
+            st = MonitorState(was_in_stock=True, last_alerted_window_key="since-123")
+            st.save(st_p)
+            loaded_st = MonitorState.load(st_p)
+            self.assertTrue(loaded_st.was_in_stock)
+            self.assertEqual(loaded_st.last_alerted_window_key, "since-123")
+
+
+class CliStatusTests(unittest.TestCase):
+    def test_status_json_output(self) -> None:
+        cfg = PulseConfig()
+        cgi = parse_cgi_html(SAMPLE_CGI_INSTOCK)
+        bra = parse_bra_payload(SAMPLE_BRA_INSTOCK)
+        snap = merge_readings(cgi, bra, cfg, now_epoch=1798575300.0)
+        buf = io.StringIO()
+        with patch("maple_pulse.cli.scan_once", return_value=snap), patch("sys.stdout", buf):
+            rc = cli_main(["status", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["in_stock"])
+        self.assertEqual(parsed["spread"]["sticker_status"], "ABOVE SPOT")
+        self.assertEqual(parsed["spread"]["net_status"], "BELOW SPOT")
+
+
+if __name__ == "__main__":
+    unittest.main()

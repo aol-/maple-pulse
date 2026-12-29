@@ -1,0 +1,14 @@
+[Unit]
+Description=Maple Pulse — Costco Gold Maple Leaf Desktop Widget & Restock Notifier
+PartOf=graphical-session.target
+After=graphical-session.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/maple-pulse widget --background
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

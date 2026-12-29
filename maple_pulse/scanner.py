@@ -1,0 +1,429 @@
+"""Compliant dual-source stock & live gold spot scanner.
+
+Queries public HTTP-200 aggregator feeds (Bullion Restock Alerts JSON +
+Costco Gold Inventory JSON-LD/HTML + Coinbase PAXG-USD spot fallback) without
+scraping or challenging Kasada-protected Costco endpoints.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import html as html_lib
+import json
+import re
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+from .models import (
+    BRA_STATUS_URL,
+    CGI_ITEM_URL_TEMPLATE,
+    DEFAULT_ITEM_ID,
+    DEFAULT_SKU,
+    DEFAULT_TARGET_YEAR,
+    PAXG_SPOT_URL,
+    PulseConfig,
+    ScanSnapshot,
+    SourceReading,
+    compute_spread,
+)
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _http_get_text(url: str, timeout: float = 8.0) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            "Cache-Control": "no-cache",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return raw.decode("utf-8", errors="replace")
+
+
+def _to_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.replace("$", "").replace(",", "").strip()
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+    return None
+
+
+def _is_target_bra_item(
+    item: dict[str, Any],
+    sku: str,
+    item_id: str,
+    target_year: str,
+) -> bool:
+    name = str(item.get("name", ""))
+    name_l = name.lower()
+    url = str(item.get("url", ""))
+    metal = str(item.get("metal", "")).lower()
+
+    if "silver" in name_l or metal == "silver":
+        return False
+
+    if sku and re.search(rf"(?<!\d){re.escape(sku)}(?!\d)", url):
+        return True
+    if item_id and re.search(rf"(?<!\d){re.escape(item_id)}(?!\d)", url):
+        return True
+
+    if metal == "gold" and "maple leaf" in name_l:
+        if not target_year or target_year in name:
+            return True
+    return False
+
+
+def parse_bra_payload(
+    data: dict[str, Any],
+    sku: str = DEFAULT_SKU,
+    item_id: str = DEFAULT_ITEM_ID,
+    target_year: str = DEFAULT_TARGET_YEAR,
+) -> SourceReading:
+    """Parse https://bullionrestockalerts.com/status.json into a SourceReading."""
+    if not isinstance(data, dict):
+        return SourceReading(source="BRA", ok=False, error="Invalid JSON payload")
+
+    spot_obj = data.get("spot") if isinstance(data.get("spot"), dict) else {}
+    spot_gold = _to_float(spot_obj.get("gold"))
+    spot_chg = _to_float(spot_obj.get("gold_chg"))
+    checked = _to_float(data.get("checked"))
+
+    in_stock_list = data.get("in_stock")
+    matches: list[dict[str, Any]] = []
+    if isinstance(in_stock_list, list):
+        for entry in in_stock_list:
+            if isinstance(entry, dict) and _is_target_bra_item(entry, sku, item_id, target_year):
+                matches.append(entry)
+
+    in_stock = len(matches) > 0
+    since_vals = [_to_float(m.get("since")) for m in matches]
+    valid_since = [s for s in since_vals if s is not None]
+    since_epoch = min(valid_since) if valid_since else None
+
+    last_summary = ""
+    last_by_name = data.get("last_by_name")
+    if isinstance(last_by_name, dict):
+        for key, info in last_by_name.items():
+            kl = str(key).lower()
+            if "silver" in kl:
+                continue
+            if "gold" in kl and "maple leaf" in kl and (not target_year or target_year in str(key)):
+                if isinstance(info, dict):
+                    when = str(info.get("when", "")).strip()
+                    lasted = str(info.get("lasted", "")).strip()
+                    if when and lasted:
+                        last_summary = f"{when} ET (lasted {lasted})"
+                    elif when:
+                        last_summary = f"{when} ET"
+                break
+
+    status_text = "In stock on Costco.com" if in_stock else "Out of stock"
+    return SourceReading(
+        source="BRA",
+        ok=True,
+        in_stock=in_stock,
+        maple_price=None,
+        spot_price=spot_gold,
+        spot_change_pct=spot_chg,
+        checked_epoch=checked,
+        in_stock_since_epoch=since_epoch,
+        status_text=status_text,
+        last_drop_summary=last_summary,
+    )
+
+
+def _extract_product_ld(html: str) -> dict[str, Any] | None:
+    for match in re.finditer(
+        r'<script\s+type="application/ld\+json"[^>]*>(.*?)</script>',
+        html,
+        re.IGNORECASE | re.DOTALL,
+    ):
+        raw = match.group(1).strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        candidates: list[Any] = []
+        if isinstance(obj, dict):
+            if isinstance(obj.get("@graph"), list):
+                candidates.extend(obj["@graph"])
+            candidates.append(obj)
+        elif isinstance(obj, list):
+            candidates.extend(obj)
+        for node in candidates:
+            if isinstance(node, dict) and node.get("@type") == "Product":
+                return node
+    return None
+
+
+def _parse_iso_epoch(raw_iso: str) -> float | None:
+    val = raw_iso.strip()
+    if not val:
+        return None
+    if val.endswith("Z"):
+        val = val[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def parse_cgi_html(html: str, item_id: str = DEFAULT_ITEM_ID) -> SourceReading:
+    """Parse https://costcogoldinventory.com/online-inventory/<item_id> HTML."""
+    in_stock: bool | None = None
+    maple_price: float | None = None
+    status_text = ""
+    checked_epoch: float | None = None
+    implied_spot: float | None = None
+
+    product_ld = _extract_product_ld(html)
+    if product_ld:
+        offers = product_ld.get("offers")
+        offer: dict[str, Any] | None = None
+        if isinstance(offers, dict):
+            offer = offers
+        elif isinstance(offers, list) and offers and isinstance(offers[0], dict):
+            offer = offers[0]
+        if offer:
+            avail = str(offer.get("availability", ""))
+            if avail.endswith("/InStock") or avail == "InStock":
+                in_stock = True
+            elif avail.endswith("/OutOfStock") or avail == "OutOfStock":
+                in_stock = False
+            maple_price = _to_float(offer.get("price"))
+
+    status_match = re.search(
+        r'<span\s+class="stock-status\s+(available|unavailable)"[^>]*>(.*?)</span>',
+        html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if status_match:
+        cls_flag = status_match.group(1).lower()
+        status_text = html_lib.unescape(re.sub(r"<[^>]+>", "", status_match.group(2))).strip()
+        if in_stock is None:
+            in_stock = cls_flag == "available"
+
+    time_match = re.search(
+        r'<time\s+class="timestamp"[^>]*datetime="([^"]+)"',
+        html,
+        re.IGNORECASE,
+    )
+    if time_match:
+        checked_epoch = _parse_iso_epoch(time_match.group(1))
+
+    if maple_price is None:
+        price_match = re.search(
+            r'<strong\s+class="main-price"[^>]*>\s*\$([0-9,]+\.[0-9]{2})\s*</strong>',
+            html,
+            re.IGNORECASE,
+        )
+        if price_match:
+            maple_price = _to_float(price_match.group(1))
+
+    # Extract optional implied spot from "<small>$118.91 (+3.4%) over spot today</small>"
+    spot_diff_match = re.search(
+        r'\$([0-9,]+\.[0-9]{2})\s*\([^)]*\)\s*(over|under)\s+spot\s+today',
+        html_lib.unescape(html),
+        re.IGNORECASE,
+    )
+    if spot_diff_match and maple_price is not None:
+        diff_usd = _to_float(spot_diff_match.group(1))
+        direction = spot_diff_match.group(2).lower()
+        if diff_usd is not None:
+            implied_spot = round(
+                maple_price - diff_usd if direction == "over" else maple_price + diff_usd,
+                2,
+            )
+
+    if in_stock is None and maple_price is None:
+        return SourceReading(
+            source="CGI",
+            ok=False,
+            error=f"Could not parse stock or price from CGI item {item_id}",
+        )
+
+    last_summary = ""
+    if in_stock is False and status_text:
+        last_summary = status_text
+
+    return SourceReading(
+        source="CGI",
+        ok=True,
+        in_stock=in_stock,
+        maple_price=maple_price,
+        spot_price=implied_spot,
+        checked_epoch=checked_epoch,
+        status_text=status_text or ("In stock on Costco.com" if in_stock else "Out of stock"),
+        last_drop_summary=last_summary,
+    )
+
+
+def fetch_bra_status(config: PulseConfig, url: str = BRA_STATUS_URL) -> SourceReading:
+    try:
+        text = _http_get_text(url, timeout=config.http_timeout_sec)
+        data = json.loads(text)
+        return parse_bra_payload(
+            data,
+            sku=config.sku,
+            item_id=config.item_id,
+            target_year=config.target_year,
+        )
+    except Exception as exc:
+        return SourceReading(source="BRA", ok=False, error=str(exc))
+
+
+def fetch_cgi_item(config: PulseConfig) -> SourceReading:
+    url = CGI_ITEM_URL_TEMPLATE.format(item_id=config.item_id)
+    try:
+        text = _http_get_text(url, timeout=config.http_timeout_sec)
+        return parse_cgi_html(text, item_id=config.item_id)
+    except Exception as exc:
+        return SourceReading(source="CGI", ok=False, error=str(exc))
+
+
+def fetch_coinbase_paxg_spot(timeout: float = 6.0) -> tuple[float | None, str]:
+    try:
+        text = _http_get_text(PAXG_SPOT_URL, timeout=timeout)
+        payload = json.loads(text)
+        amount = _to_float(payload.get("data", {}).get("amount"))
+        if amount and amount > 0:
+            return amount, "Coinbase PAXG-USD (proxy)"
+    except Exception:
+        pass
+    return None, ""
+
+
+def merge_readings(
+    cgi: SourceReading,
+    bra: SourceReading,
+    config: PulseConfig,
+    fallback_spot_fn: Callable[[], tuple[float | None, str]] | None = None,
+    now_epoch: float | None = None,
+) -> ScanSnapshot:
+    """Merge CGI (30s scan) and BRA (JSON feed) into a single ScanSnapshot."""
+    ts = now_epoch if now_epoch is not None else time.time()
+
+    if not cgi.ok and not bra.ok:
+        err = f"CGI failed ({cgi.error}); BRA failed ({bra.error})"
+        return ScanSnapshot(
+            timestamp_epoch=ts,
+            in_stock=False,
+            status_headline="Scan unavailable (both feeds offline)",
+            in_stock_since_epoch=None,
+            last_drop_summary="",
+            maple_price=None,
+            price_is_live=False,
+            spot_price=None,
+            spot_change_pct=None,
+            spot_source="",
+            spread=None,
+            cgi=cgi,
+            bra=bra,
+            error=err,
+        )
+
+    # Resolve in_stock with newer-timestamp preference when sources disagree
+    in_stock: bool
+    if cgi.ok and bra.ok and cgi.in_stock is not None and bra.in_stock is not None:
+        if cgi.in_stock == bra.in_stock:
+            in_stock = cgi.in_stock
+        elif cgi.checked_epoch is not None and bra.checked_epoch is not None:
+            in_stock = cgi.in_stock if cgi.checked_epoch >= bra.checked_epoch else bra.in_stock
+        else:
+            in_stock = bool(cgi.in_stock or bra.in_stock)
+    elif cgi.ok and cgi.in_stock is not None:
+        in_stock = cgi.in_stock
+    else:
+        in_stock = bool(bra.in_stock)
+
+    # Spot price priority: BRA XAU/USD -> CGI implied spot -> Coinbase PAXG-USD fallback
+    spot_price: float | None = None
+    spot_change_pct: float | None = bra.spot_change_pct if bra.ok else None
+    spot_source = ""
+
+    if bra.ok and bra.spot_price and bra.spot_price > 0:
+        spot_price = round(bra.spot_price, 2)
+        spot_source = "Bullion Restock Alerts XAU/USD"
+    elif cgi.ok and cgi.spot_price and cgi.spot_price > 0:
+        spot_price = round(cgi.spot_price, 2)
+        spot_source = "Costco Gold Inventory implied spot"
+    else:
+        fn = fallback_spot_fn or (lambda: fetch_coinbase_paxg_spot(timeout=config.http_timeout_sec))
+        fb_spot, fb_src = fn()
+        if fb_spot and fb_spot > 0:
+            spot_price = round(fb_spot, 2)
+            spot_source = fb_src
+
+    maple_price = cgi.maple_price if (cgi.ok and cgi.maple_price and cgi.maple_price > 0) else None
+    price_is_live = bool(in_stock and cgi.ok and cgi.in_stock and maple_price is not None)
+
+    spread = None
+    if maple_price is not None and spot_price is not None:
+        spread = compute_spread(
+            maple_price=maple_price,
+            spot_price=spot_price,
+            rewards_pct=config.rewards_pct,
+            tax_pct=config.tax_pct,
+        )
+
+    in_stock_since = bra.in_stock_since_epoch if (bra.ok and in_stock) else None
+    last_drop_summary = (bra.last_drop_summary if bra.ok else "") or (
+        cgi.last_drop_summary if cgi.ok else ""
+    )
+
+    if in_stock:
+        status_headline = "In stock on Costco.com"
+    else:
+        status_headline = (
+            cgi.status_text
+            if (cgi.ok and cgi.status_text and "out of stock" in cgi.status_text.lower())
+            else "Out of stock on Costco.com"
+        )
+
+    return ScanSnapshot(
+        timestamp_epoch=ts,
+        in_stock=in_stock,
+        status_headline=status_headline,
+        in_stock_since_epoch=in_stock_since,
+        last_drop_summary=last_drop_summary,
+        maple_price=maple_price,
+        price_is_live=price_is_live,
+        spot_price=spot_price,
+        spot_change_pct=spot_change_pct,
+        spot_source=spot_source,
+        spread=spread,
+        cgi=cgi,
+        bra=bra,
+        error=None,
+    )
+
+
+def scan_once(config: PulseConfig) -> ScanSnapshot:
+    """Concurrently poll both public trackers and merge into a ScanSnapshot."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_bra = pool.submit(fetch_bra_status, config)
+        fut_cgi = pool.submit(fetch_cgi_item, config)
+        bra = fut_bra.result()
+        cgi = fut_cgi.result()
+    return merge_readings(cgi=cgi, bra=bra, config=config)
