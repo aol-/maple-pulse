@@ -16,7 +16,8 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import APP_ID, __version__
-from .models import AlertEvent, PulseConfig, ScanSnapshot, compute_spread
+from .chart import draw_14d_price_chart
+from .models import AlertEvent, DailyPricePoint, PulseConfig, ScanSnapshot, compute_spread
 from .monitor import (
     ET_ZONE,
     MonitorState,
@@ -350,6 +351,24 @@ class SpreadGauge(Gtk.DrawingArea):
                 cr.stroke()
 
 
+class DailyPriceChart(Gtk.DrawingArea):
+    """GTK4 Cairo drawing area rendering the 14-day daily Maple Leaf price chart."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_content_height(152)
+        self.set_hexpand(True)
+        self._points: list[DailyPricePoint] = []
+        self.set_draw_func(self._on_draw)
+
+    def set_points(self, points: list[DailyPricePoint]) -> None:
+        self._points = list(points)
+        self.queue_draw()
+
+    def _on_draw(self, _area, cr, width: int, height: int) -> None:
+        draw_14d_price_chart(cr, 2.0, 2.0, max(40.0, width - 4.0), max(60.0, height - 4.0), self._points, u=1.0)
+
+
 class MaplePulseWindow(Adw.ApplicationWindow):
     """Compact dark bullion HUD window for Maple Pulse."""
 
@@ -357,7 +376,7 @@ class MaplePulseWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="Maple Pulse")
         self._app = app
         self.add_css_class("maple-window")
-        self.set_default_size(440, 560)
+        self.set_default_size(465, 725)
         self.set_resizable(True)
         if app.background:
             self.set_hide_on_close(True)
@@ -583,6 +602,13 @@ class MaplePulseWindow(Adw.ApplicationWindow):
         # Visual spread gauge
         self._gauge = SpreadGauge()
         verdict_card.append(self._gauge)
+
+        # 3b. 14-Day Daily Maple Price Graph Card
+        chart_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        chart_card.add_css_class("card-box")
+        self._daily_chart = DailyPriceChart()
+        chart_card.append(self._daily_chart)
+        root.append(chart_card)
 
         # 4. Footer telemetry strip
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -866,6 +892,9 @@ class MaplePulseWindow(Adw.ApplicationWindow):
         else:
             self._spot_gap_verdict_lbl.set_label("● AWAITING NEXT MATCH")
             self._set_verdict_style(self._spot_gap_verdict_lbl, "AT SPOT")
+
+        # 14-Day Daily Maple Price Chart
+        self._daily_chart.set_points(snap.daily_history_14d)
 
         # Sources telemetry footer
         cgi_tag = "ERR" if not snap.cgi.ok else ("IN" if snap.cgi.in_stock else "OUT")

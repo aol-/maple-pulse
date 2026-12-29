@@ -19,7 +19,12 @@ from maple_pulse.monitor import (
     recommended_interval,
     update_and_compute_trend,
 )
-from maple_pulse.scanner import merge_readings, parse_bra_payload, parse_cgi_html
+from maple_pulse.scanner import (
+    extract_14d_daily_history,
+    merge_readings,
+    parse_bra_payload,
+    parse_cgi_html,
+)
 
 
 SAMPLE_CGI_INSTOCK = """
@@ -442,6 +447,80 @@ class BackgroundHudTests(unittest.TestCase):
         bl_off = 1000 * stride + 50 * 4
         hud_off = (by + 40) * stride + (bx + 40) * 4
         self.assertNotEqual(raw[bl_off : bl_off + 4], raw[hud_off : hud_off + 4])
+
+
+SAMPLE_PRODUCT_DATA_HTML = """
+<script type="application/json" id="product-data">
+{
+  "asOf": "2026-12-29T22:54:19Z",
+  "periods": [
+    {"start": "2026-12-12T17:13:02Z", "finish": "2026-12-12T17:26:56Z", "price": 3839.99, "isOpen": false},
+    {"start": "2026-12-24T18:42:29Z", "finish": "2026-12-25T00:32:44Z", "price": 3719.99, "isOpen": false},
+    {"start": "2026-12-25T02:10:49Z", "finish": "2026-12-25T02:19:00Z", "price": 3719.99, "isOpen": false},
+    {"start": "2026-12-26T21:19:23Z", "finish": "2026-12-26T21:26:33Z", "price": 3719.99, "isOpen": false},
+    {"start": "2026-12-28T14:27:45Z", "finish": "2026-12-28T14:33:55Z", "price": 3719.99, "isOpen": false},
+    {"start": "2026-12-28T18:12:27Z", "finish": "2026-12-28T22:30:21Z", "price": 3689.99, "isOpen": false},
+    {"start": "2026-12-29T18:17:01Z", "finish": "2026-12-29T22:54:19Z", "price": 3659.99, "isOpen": true}
+  ],
+  "spotDaily": [
+    {"at": "2026-12-28T00:00:27Z", "price": 3598.70},
+    {"at": "2026-12-29T00:00:02Z", "price": 3585.81}
+  ]
+}
+</script>
+"""
+
+
+class DailyChart14dTests(unittest.TestCase):
+    def test_extract_14d_daily_history_and_up_down_deltas(self) -> None:
+        pts = extract_14d_daily_history(SAMPLE_PRODUCT_DATA_HTML, days=14)
+        self.assertEqual(len(pts), 14)
+        self.assertEqual(pts[0].date_iso, "2026-12-16")
+        self.assertEqual(pts[-1].date_iso, "2026-12-29")
+
+        # Dec 16..23 carried forward at $3,839.99 (OOS)
+        by_date = {p.date_iso: p for p in pts}
+        self.assertFalse(by_date["2026-12-16"].observed)
+        self.assertAlmostEqual(by_date["2026-12-16"].price or 0, 3839.99, places=2)
+        self.assertFalse(by_date["2026-12-23"].observed)
+
+        # Dec 24 drop -$120.00 to $3,719.99
+        d24 = by_date["2026-12-24"]
+        self.assertTrue(d24.observed)
+        self.assertAlmostEqual(d24.price or 0, 3719.99, places=2)
+        self.assertAlmostEqual(d24.delta_usd or 0, -120.0, places=2)
+        self.assertEqual(d24.direction, "DOWN")
+
+        # Dec 28 intraday two-step ($3,719.99 -> $3,689.99)
+        d28 = by_date["2026-12-28"]
+        self.assertTrue(d28.observed)
+        self.assertAlmostEqual(d28.open_price or 0, 3719.99, places=2)
+        self.assertAlmostEqual(d28.price or 0, 3689.99, places=2)
+        self.assertAlmostEqual(d28.delta_usd or 0, -30.0, places=2)
+        self.assertEqual(d28.direction, "DOWN")
+
+        # Dec 29 drop -$30.00 to $3,659.99
+        d29 = by_date["2026-12-29"]
+        self.assertTrue(d29.observed)
+        self.assertAlmostEqual(d29.price or 0, 3659.99, places=2)
+        self.assertAlmostEqual(d29.delta_usd or 0, -30.0, places=2)
+        self.assertEqual(d29.direction, "DOWN")
+
+    def test_draw_14d_price_chart_renders_cleanly(self) -> None:
+        import cairo
+        from maple_pulse.chart import draw_14d_price_chart
+
+        pts = extract_14d_daily_history(SAMPLE_PRODUCT_DATA_HTML, days=14)
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 460, 160)
+        cr = cairo.Context(surf)
+        cr.set_source_rgb(0.04, 0.06, 0.05)
+        cr.paint()
+        before = bytes(surf.get_data())
+
+        draw_14d_price_chart(cr, 8.0, 8.0, 444.0, 144.0, pts, u=1.0)
+        surf.flush()
+        after = bytes(surf.get_data())
+        self.assertNotEqual(before, after)
 
 
 if __name__ == "__main__":

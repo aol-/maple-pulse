@@ -17,6 +17,7 @@ import time
 from typing import Callable
 from urllib.parse import unquote, urlparse
 
+from .chart import draw_14d_price_chart
 from .models import PulseConfig, ScanSnapshot, default_config_path
 from .monitor import ET_ZONE, MonitorState, is_in_drip_watch
 
@@ -292,8 +293,8 @@ def render_hud_on_surface(
     scale_mul = max(0.6, min(2.0, float(config.bg_scale or 1.0)))
     u = (sh / 1080.0) * scale_mul
 
-    card_w = 450.0 * u
-    card_h = 332.0 * u
+    card_w = 460.0 * u
+    card_h = 478.0 * u
     margin_x = 28.0 * u
     margin_top = 48.0 * u  # clears GNOME top bar cleanly
     margin_bottom = 32.0 * u
@@ -645,6 +646,24 @@ def render_hud_on_surface(
             cr.set_source_rgba(0.03, 0.07, 0.05, 1.0)
             cr.set_line_width(1.2 * u)
             cr.stroke()
+
+    # 4b. 14-Day Daily Maple Price Chart
+    chart_div_y = cy + 303.0 * u
+    cr.set_source_rgba(0.16, 0.28, 0.22, 0.85)
+    cr.set_line_width(1.0 * u)
+    cr.move_to(ix, chart_div_y)
+    cr.line_to(ir, chart_div_y)
+    cr.stroke()
+
+    draw_14d_price_chart(
+        cr,
+        ix,
+        cy + 311.0 * u,
+        iw,
+        135.0 * u,
+        snap.daily_history_14d,
+        u=u,
+    )
 
     # 5. Footer telemetry bar
     fy = cy + card_h - 23.0 * u

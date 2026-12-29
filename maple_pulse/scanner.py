@@ -8,7 +8,7 @@ scraping or challenging Kasada-protected Costco endpoints.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import html as html_lib
 import json
 import re
@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo
 
 from .models import (
     BRA_STATUS_URL,
@@ -24,11 +25,14 @@ from .models import (
     DEFAULT_SKU,
     DEFAULT_TARGET_YEAR,
     PAXG_SPOT_URL,
+    DailyPricePoint,
     PulseConfig,
     ScanSnapshot,
     SourceReading,
     compute_spread,
 )
+
+ET_ZONE = ZoneInfo("America/New_York")
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -174,8 +178,8 @@ def _extract_product_ld(html: str) -> dict[str, Any] | None:
     return None
 
 
-def _parse_iso_epoch(raw_iso: str) -> float | None:
-    val = raw_iso.strip()
+def _parse_iso_dt(raw_iso: str) -> datetime | None:
+    val = (raw_iso or "").strip()
     if not val:
         return None
     if val.endswith("Z"):
@@ -184,9 +188,157 @@ def _parse_iso_epoch(raw_iso: str) -> float | None:
         dt = datetime.fromisoformat(val)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        return dt
     except ValueError:
         return None
+
+
+def _parse_iso_epoch(raw_iso: str) -> float | None:
+    dt = _parse_iso_dt(raw_iso)
+    return dt.timestamp() if dt is not None else None
+
+
+def extract_14d_daily_history(
+    html: str,
+    now_epoch: float | None = None,
+    days: int = 14,
+) -> list[DailyPricePoint]:
+    """Build a contiguous ET 14-day daily Maple price series from CGI #product-data."""
+    periods: list[tuple[datetime, datetime, float]] = []
+    spot_by_day: dict[date, float] = {}
+    as_of_dt: datetime | None = None
+
+    pdata_match = re.search(
+        r'<script\s+type="application/json"\s+id="product-data"[^>]*>(.*?)</script>',
+        html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if pdata_match:
+        try:
+            pdata = json.loads(pdata_match.group(1))
+            if isinstance(pdata, dict):
+                as_of_dt = _parse_iso_dt(str(pdata.get("asOf", "")))
+                raw_periods = pdata.get("periods")
+                if isinstance(raw_periods, list):
+                    for item in raw_periods:
+                        if not isinstance(item, dict):
+                            continue
+                        st = _parse_iso_dt(str(item.get("start", "")))
+                        fn = _parse_iso_dt(str(item.get("finish", ""))) or st
+                        pr = _to_float(item.get("price"))
+                        if st is not None and fn is not None and pr is not None and pr > 0:
+                            periods.append((st, max(st, fn), round(pr, 2)))
+                raw_spots = pdata.get("spotDaily")
+                if isinstance(raw_spots, list):
+                    for sp in raw_spots:
+                        if not isinstance(sp, dict):
+                            continue
+                        dt_sp = _parse_iso_dt(str(sp.get("at", "")))
+                        pr_sp = _to_float(sp.get("price"))
+                        if dt_sp is not None and pr_sp is not None and pr_sp > 0:
+                            # spotDaily timestamps are UTC midnight markers for that calendar date
+                            spot_by_day[dt_sp.date()] = round(pr_sp, 2)
+        except ValueError:
+            pass
+
+    # Fallback: parse <ol class="restock-event-list"> if #product-data missing
+    if not periods:
+        for ol in re.finditer(
+            r'<ol\s+class="restock-event-list[^"]*"[^>]*>(.*?)</ol>',
+            html,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            for li in re.findall(r"<li>(.*?)</li>", ol.group(1), re.IGNORECASE | re.DOTALL):
+                dt_m = re.search(r'datetime="([^"]+)"', li, re.IGNORECASE)
+                pr_m = re.search(
+                    r'<div\s+class="event-price"[^>]*>\s*\$([0-9,]+\.[0-9]{2})',
+                    li,
+                    re.IGNORECASE,
+                )
+                if dt_m and pr_m:
+                    dt_v = _parse_iso_dt(dt_m.group(1))
+                    pr_v = _to_float(pr_m.group(1))
+                    if dt_v is not None and pr_v is not None and pr_v > 0:
+                        periods.append((dt_v, dt_v, round(pr_v, 2)))
+
+    if not periods:
+        return []
+
+    periods.sort(key=lambda t: t[0])
+
+    if now_epoch is not None:
+        end_day = datetime.fromtimestamp(now_epoch, tz=timezone.utc).astimezone(ET_ZONE).date()
+    elif as_of_dt is not None:
+        end_day = as_of_dt.astimezone(ET_ZONE).date()
+    else:
+        end_day = datetime.now(ET_ZONE).date()
+
+    span_days = max(2, int(days))
+    window_days = [end_day - timedelta(days=(span_days - 1 - i)) for i in range(span_days)]
+    first_day = window_days[0]
+
+    # Carry-in price from the latest stock window strictly before the 14-day window
+    carry_in_price: float | None = None
+    for st, fn, pr in periods:
+        if fn.astimezone(ET_ZONE).date() < first_day or st.astimezone(ET_ZONE).date() < first_day:
+            carry_in_price = pr
+
+    # Pre-convert periods to ET date bounds
+    et_periods = [
+        (st.astimezone(ET_ZONE).date(), fn.astimezone(ET_ZONE).date(), pr)
+        for st, fn, pr in periods
+    ]
+
+    points: list[DailyPricePoint] = []
+    carry_price = carry_in_price
+    prev_effective = carry_in_price
+
+    for day in window_days:
+        day_prices = [pr for (d_start, d_end, pr) in et_periods if d_start <= day <= d_end]
+        if day_prices:
+            observed = True
+            open_p = day_prices[0]
+            close_p = day_prices[-1]
+            high_p = max(day_prices)
+            low_p = min(day_prices)
+            eff_price: float | None = close_p
+            carry_price = close_p
+        else:
+            observed = False
+            open_p = high_p = low_p = None
+            eff_price = carry_price
+
+        delta_usd: float | None = None
+        delta_pct: float | None = None
+        direction = "FLAT"
+        if eff_price is not None and prev_effective is not None and prev_effective > 0:
+            delta_usd = round(eff_price - prev_effective, 2)
+            delta_pct = round((delta_usd / prev_effective) * 100.0, 2)
+            if delta_usd < -0.005:
+                direction = "DOWN"
+            elif delta_usd > 0.005:
+                direction = "UP"
+
+        if eff_price is not None:
+            prev_effective = eff_price
+
+        points.append(
+            DailyPricePoint(
+                date_iso=day.isoformat(),
+                label=day.strftime("%b %-d"),
+                price=eff_price,
+                open_price=open_p,
+                high_price=high_p,
+                low_price=low_p,
+                observed=observed,
+                delta_usd=delta_usd,
+                delta_pct=delta_pct,
+                direction=direction,
+                spot_price=spot_by_day.get(day),
+            )
+        )
+
+    return points
 
 
 def _extract_cgi_prev_window(
@@ -324,6 +476,7 @@ def parse_cgi_html(html: str, item_id: str = DEFAULT_ITEM_ID) -> SourceReading:
             )
 
     prev_win_price, prev_win_prem, prev_win_label = _extract_cgi_prev_window(html, maple_price)
+    daily_14d = extract_14d_daily_history(html, now_epoch=checked_epoch)
 
     if in_stock is None and maple_price is None:
         return SourceReading(
@@ -348,6 +501,7 @@ def parse_cgi_html(html: str, item_id: str = DEFAULT_ITEM_ID) -> SourceReading:
         prev_window_price=prev_win_price,
         prev_window_premium_pct=prev_win_prem,
         prev_window_date_label=prev_win_label,
+        daily_history_14d=daily_14d,
     )
 
 
@@ -473,6 +627,32 @@ def merge_readings(
             else "Out of stock on Costco.com"
         )
 
+    daily_history = list(cgi.daily_history_14d) if (cgi.ok and cgi.daily_history_14d) else []
+    if daily_history and spot_price is not None:
+        last_pt = daily_history[-1]
+        eff_today_price = maple_price if (in_stock and maple_price is not None) else last_pt.price
+        prev_p = daily_history[-2].price if len(daily_history) >= 2 else None
+        delta_u = last_pt.delta_usd
+        delta_p = last_pt.delta_pct
+        direction = last_pt.direction
+        if eff_today_price is not None and prev_p is not None and prev_p > 0:
+            delta_u = round(eff_today_price - prev_p, 2)
+            delta_p = round((delta_u / prev_p) * 100.0, 2)
+            direction = "DOWN" if delta_u < -0.005 else ("UP" if delta_u > 0.005 else "FLAT")
+        daily_history[-1] = DailyPricePoint(
+            date_iso=last_pt.date_iso,
+            label=last_pt.label,
+            price=eff_today_price,
+            open_price=last_pt.open_price,
+            high_price=max(last_pt.high_price or eff_today_price, eff_today_price) if eff_today_price else last_pt.high_price,
+            low_price=min(last_pt.low_price or eff_today_price, eff_today_price) if eff_today_price else last_pt.low_price,
+            observed=last_pt.observed or bool(in_stock and maple_price is not None),
+            delta_usd=delta_u,
+            delta_pct=delta_p,
+            direction=direction,
+            spot_price=spot_price,
+        )
+
     return ScanSnapshot(
         timestamp_epoch=ts,
         in_stock=in_stock,
@@ -487,6 +667,7 @@ def merge_readings(
         spread=spread,
         cgi=cgi,
         bra=bra,
+        daily_history_14d=daily_history,
         error=None,
     )
 

@@ -178,6 +178,24 @@ class TrendVerdict:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class DailyPricePoint:
+    date_iso: str
+    label: str
+    price: float | None
+    open_price: float | None = None
+    high_price: float | None = None
+    low_price: float | None = None
+    observed: bool = False
+    delta_usd: float | None = None
+    delta_pct: float | None = None
+    direction: str = "FLAT"  # "DOWN" | "UP" | "FLAT"
+    spot_price: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class SourceReading:
     source: str
@@ -193,10 +211,13 @@ class SourceReading:
     prev_window_price: float | None = None
     prev_window_premium_pct: float | None = None
     prev_window_date_label: str = ""
+    daily_history_14d: list[DailyPricePoint] = field(default_factory=list)
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["daily_history_14d"] = [p.to_dict() for p in self.daily_history_14d]
+        return d
 
 
 @dataclass
@@ -215,6 +236,7 @@ class ScanSnapshot:
     cgi: SourceReading
     bra: SourceReading
     trend: TrendVerdict | None = None
+    daily_history_14d: list[DailyPricePoint] = field(default_factory=list)
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -231,6 +253,7 @@ class ScanSnapshot:
             "spot_source": self.spot_source,
             "spread": self.spread.to_dict() if self.spread else None,
             "trend": self.trend.to_dict() if self.trend else None,
+            "daily_history_14d": [p.to_dict() for p in self.daily_history_14d],
             "cgi": self.cgi.to_dict(),
             "bra": self.bra.to_dict(),
             "error": self.error,

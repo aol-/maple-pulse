@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from .models import (
     AlertEvent,
+    DailyPricePoint,
     PulseConfig,
     ScanSnapshot,
     TrendVerdict,
@@ -19,6 +20,47 @@ from .models import (
 )
 
 ET_ZONE = ZoneInfo("America/New_York")
+
+
+def default_history_cache_path() -> Path:
+    return default_state_path().parent / "daily_history.json"
+
+
+def sync_daily_history_cache(
+    snapshot: ScanSnapshot,
+    write: bool = True,
+    cache_path: Path | None = None,
+) -> list[DailyPricePoint]:
+    """Persist fresh 14-day daily price points or hydrate from cache if CGI hiccuped."""
+    path = cache_path or default_history_cache_path()
+    if snapshot.daily_history_14d:
+        if write:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".json.tmp")
+                payload = [p.to_dict() for p in snapshot.daily_history_14d]
+                tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError:
+                pass
+        return snapshot.daily_history_14d
+
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                valid = {f for f in DailyPricePoint.__dataclass_fields__}
+                loaded = [
+                    DailyPricePoint(**{k: v for k, v in item.items() if k in valid})
+                    for item in raw
+                    if isinstance(item, dict) and "date_iso" in item and "label" in item
+                ]
+                if loaded:
+                    snapshot.daily_history_14d = loaded
+                    return loaded
+        except (OSError, ValueError, TypeError):
+            pass
+    return snapshot.daily_history_14d
 
 
 @dataclass
@@ -72,7 +114,10 @@ def update_and_compute_trend(
     Falls back to CGI's historical restock window on cold start before a second live tick arrives.
     """
     if snapshot.error or snapshot.maple_price is None or snapshot.spot_price is None:
+        sync_daily_history_cache(snapshot, write=False)
         return None
+
+    sync_daily_history_cache(snapshot, write=mutate_state)
 
     maple = round(snapshot.maple_price, 2)
     spot = round(snapshot.spot_price, 2)
