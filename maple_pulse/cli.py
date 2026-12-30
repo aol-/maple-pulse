@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import math
 import os
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -17,6 +20,8 @@ from .models import AlertEvent, PulseConfig, ScanSnapshot
 from .monitor import (
     ET_ZONE,
     MonitorState,
+    compute_backoff_interval,
+    compute_diagnostics,
     evaluate_transition,
     format_spread_summary,
     recommended_interval,
@@ -89,11 +94,32 @@ def _print_status_table(snap: ScanSnapshot, config: PulseConfig) -> None:
     cgi_s = "ERR" if not snap.cgi.ok else ("IN" if snap.cgi.in_stock else "OUT")
     bra_s = "ERR" if not snap.bra.ok else ("IN" if snap.bra.in_stock else "OUT")
     print(f"Sources : CGI={cgi_s} | BRA={bra_s}")
+    if snap.diagnostics:
+        diag = snap.diagnostics
+        t14 = diag.get("trend_14d")
+        if isinstance(t14, dict):
+            print(
+                f"14D Stat: ${t14['min_price']:,.2f}–${t14['max_price']:,.2f} "
+                f"(mean ${t14['mean_price']:,.2f}, z={t14['z_score']:+.2f}, "
+                f"slope {t14['slope_usd_per_day']:+.2f}/d {t14['trend_regime']})"
+            )
+        print(
+            f"Health  : {str(diag.get('health', 'ok')).upper()} | Deal={diag.get('deal_rating', 'UNKNOWN')} "
+            f"| Sources={diag.get('source_agreement', 'UNKNOWN')}"
+        )
+        anoms = diag.get("anomalies") or []
+        if anoms:
+            print("Alerts  : " + "; ".join(f"[{a['severity'].upper()}] {a['code']}: {a['message']}" for a in anoms))
     print(f"Costco  : {config.product_url}")
 
 
-def _run_background_loop(config: PulseConfig, render_wallpaper: bool = False, once: bool = False) -> int:
-    state = MonitorState.load()
+def _run_background_loop(
+    config: PulseConfig,
+    render_wallpaper: bool = False,
+    once: bool = False,
+    state_path: Path | None = None,
+) -> int:
+    state = MonitorState.load(state_path)
     notifier = Notifier()
     stop_flag = False
 
@@ -105,43 +131,83 @@ def _run_background_loop(config: PulseConfig, render_wallpaper: bool = False, on
     signal.signal(signal.SIGINT, _handle_sig)
 
     update_bg_fn = None
+    clear_cache_fn = None
     if render_wallpaper:
-        from .background_hud import update_desktop_background
+        from .background_hud import clear_wallpaper_cache, update_desktop_background
 
         update_bg_fn = update_desktop_background
+        clear_cache_fn = clear_wallpaper_cache
 
-    while not stop_flag:
-        snap = scan_once(config)
-        events = evaluate_transition(snap, state, config)
-        state.save()
+    history_cache_path = (state_path.parent / "daily_history.json") if state_path is not None else None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            while not stop_flag:
+                try:
+                    snap = scan_once(config, executor=pool)
+                    events = evaluate_transition(
+                        snap,
+                        state,
+                        config,
+                        history_cache_path=history_cache_path,
+                    )
+                    try:
+                        state.save(state_path)
+                    except OSError as save_exc:
+                        print(f"State save warning: {save_exc}", file=sys.stderr, flush=True)
 
-        now_utc = datetime.now(timezone.utc)
-        interval_sec, mode = recommended_interval(now_utc, state, config)
+                    now_utc = datetime.now(timezone.utc)
+                    base_interval, mode = recommended_interval(now_utc, state, config)
+                    interval_sec = (
+                        compute_backoff_interval(base_interval, state.consecutive_errors)
+                        if snap.error
+                        else base_interval
+                    )
 
-        if update_bg_fn is not None:
-            try:
-                update_bg_fn(snap, state, config, mode_label=mode)
-            except Exception as exc:
-                print(f"Wallpaper HUD render error: {exc}", file=sys.stderr, flush=True)
+                    if update_bg_fn is not None:
+                        try:
+                            update_bg_fn(snap, state, config, mode_label=mode)
+                        except Exception as exc:
+                            print(f"Wallpaper HUD render error: {exc}", file=sys.stderr, flush=True)
 
-        for ev in events:
-            notifier.send(ev, config, prefer_gi=False)
+                    for ev in events:
+                        notifier.send(ev, config, prefer_gi=False)
 
-        stock_str = "IN_STOCK" if snap.in_stock else "OUT_OF_STOCK"
-        spread_str = format_spread_summary(snap, config)
-        tag = "BG-HUD" if render_wallpaper else "DAEMON"
-        print(
-            f"[{now_utc.astimezone(ET_ZONE).strftime('%H:%M:%S ET')}] [{tag}] "
-            f"{stock_str} | {spread_str} | mode={mode} next={interval_sec}s",
-            flush=True,
-        )
-        if once:
-            return 0 if snap.error is None else 1
+                    stock_str = "IN_STOCK" if snap.in_stock else "OUT_OF_STOCK"
+                    spread_str = format_spread_summary(snap, config)
+                    tag = "BG-HUD" if render_wallpaper else "DAEMON"
+                    err_note = f" errs={state.consecutive_errors}" if state.consecutive_errors else ""
+                    print(
+                        f"[{now_utc.astimezone(ET_ZONE).strftime('%H:%M:%S ET')}] [{tag}] "
+                        f"{stock_str} | {spread_str} | mode={mode}{err_note} next={interval_sec}s",
+                        flush=True,
+                    )
+                    if once:
+                        return 0 if snap.error is None else 1
+                except Exception as loop_exc:
+                    state.consecutive_errors += 1
+                    state.last_error = str(loop_exc)
+                    state.last_error_epoch = time.time()
+                    try:
+                        state.save(state_path)
+                    except OSError:
+                        pass
+                    interval_sec = compute_backoff_interval(config.interval_sec, state.consecutive_errors)
+                    print(
+                        f"Scan loop recovered from unexpected error ({loop_exc}); retrying in {interval_sec}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if once:
+                        return 1
 
-        slept = 0
-        while slept < interval_sec and not stop_flag:
-            time.sleep(1)
-            slept += 1
+                slept = 0
+                while slept < interval_sec and not stop_flag:
+                    time.sleep(1)
+                    slept += 1
+        finally:
+            notifier.close()
+            if clear_cache_fn is not None:
+                clear_cache_fn()
     return 0
 
 
@@ -183,8 +249,12 @@ def _apply_common_overrides(cfg: PulseConfig, args: argparse.Namespace) -> Pulse
     if getattr(args, "item_id", None):
         cfg.item_id = args.item_id
     if getattr(args, "rewards_pct", None) is not None:
+        if not math.isfinite(args.rewards_pct):
+            raise ValueError("--rewards-pct must be a finite number")
         cfg.rewards_pct = args.rewards_pct
     if getattr(args, "tax_pct", None) is not None:
+        if not math.isfinite(args.tax_pct):
+            raise ValueError("--tax-pct must be a finite number")
         cfg.tax_pct = args.tax_pct
     if getattr(args, "interval", None) is not None:
         cfg.interval_sec = max(15, args.interval)
@@ -197,6 +267,8 @@ def _apply_common_overrides(cfg: PulseConfig, args: argparse.Namespace) -> Pulse
     if getattr(args, "position", None):
         cfg.bg_position = args.position
     if getattr(args, "scale", None) is not None:
+        if not math.isfinite(args.scale):
+            raise ValueError("--scale must be a finite number")
         cfg.bg_scale = max(0.6, min(2.0, args.scale))
     return cfg
 
@@ -210,6 +282,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--config", help="Optional path to config.json override")
+        p.add_argument("--state", help="Optional path to state.json override")
         p.add_argument("--sku", help="Costco product SKU (default: 4201073060)")
         p.add_argument("--item-id", help="Tracker item ID (default: 2135824)")
         p.add_argument("--rewards-pct", type=float, help="Rewards cashback %% (default: 4.0)")
@@ -288,11 +362,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    cfg = _apply_common_overrides(PulseConfig.load(), args)
+    cfg_path = Path(args.config) if getattr(args, "config", None) else None
+    state_path = Path(args.state) if getattr(args, "state", None) else None
+    history_cache_path = (state_path.parent / "daily_history.json") if state_path is not None else None
+    try:
+        cfg = _apply_common_overrides(PulseConfig.load(cfg_path), args)
+    except ValueError as exc:
+        print(f"Invalid CLI option: {exc}", file=sys.stderr)
+        return 2
 
     if cmd == "status":
         snap = scan_once(cfg)
-        update_and_compute_trend(snap, MonitorState.load(), mutate_state=False)
+        st = MonitorState.load(state_path)
+        update_and_compute_trend(snap, st, mutate_state=False, history_cache_path=history_cache_path)
+        compute_diagnostics(snap, st, cfg)
         if getattr(args, "json", False):
             print(json.dumps(snap.to_dict(), indent=2))
         else:
@@ -317,10 +400,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if ok else 1
 
     if cmd == "daemon":
-        return _run_background_loop(cfg, render_wallpaper=False, once=bool(getattr(args, "once", False)))
+        return _run_background_loop(
+            cfg,
+            render_wallpaper=False,
+            once=bool(getattr(args, "once", False)),
+            state_path=state_path,
+        )
 
     if cmd == "desktop-bg":
-        return _run_background_loop(cfg, render_wallpaper=True, once=bool(getattr(args, "once", False)))
+        return _run_background_loop(
+            cfg,
+            render_wallpaper=True,
+            once=bool(getattr(args, "once", False)),
+            state_path=state_path,
+        )
 
     if cmd == "widget":
         try:

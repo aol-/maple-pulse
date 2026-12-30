@@ -6,8 +6,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import math
-import os
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .models import (
@@ -16,6 +16,7 @@ from .models import (
     PulseConfig,
     ScanSnapshot,
     TrendVerdict,
+    atomic_write_text,
     default_state_path,
 )
 
@@ -36,11 +37,8 @@ def sync_daily_history_cache(
     if snapshot.daily_history_14d:
         if write:
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(".json.tmp")
                 payload = [p.to_dict() for p in snapshot.daily_history_14d]
-                tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, path)
+                atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
             except OSError:
                 pass
         return snapshot.daily_history_14d
@@ -79,6 +77,11 @@ class MonitorState:
     prev_match_epoch: float | None = None
     prev_distinct_maple_price: float | None = None
     prev_distinct_maple_label: str = ""
+    total_scans: int = 0
+    consecutive_errors: int = 0
+    last_ok_epoch: float | None = None
+    last_error: str | None = None
+    last_error_epoch: float | None = None
 
     @classmethod
     def load(cls, path: Path | None = None) -> "MonitorState":
@@ -89,17 +92,47 @@ class MonitorState:
             raw = json.loads(st_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return cls()
-            valid = {f for f in cls.__dataclass_fields__}
-            return cls(**{k: v for k, v in raw.items() if k in valid})
+            opt_float_fields = {
+                "last_in_stock_epoch",
+                "sellout_epoch",
+                "last_maple_price",
+                "cur_match_maple_price",
+                "cur_match_spot_price",
+                "cur_match_epoch",
+                "prev_match_maple_price",
+                "prev_match_spot_price",
+                "prev_match_epoch",
+                "prev_distinct_maple_price",
+                "last_ok_epoch",
+                "last_error_epoch",
+            }
+            opt_bool_fields = {"was_in_stock", "was_net_below_spot"}
+            opt_str_fields = {"last_alerted_window_key", "last_error"}
+            int_fields = {"total_scans", "consecutive_errors"}
+            kwargs: dict[str, Any] = {}
+            for k, v in raw.items():
+                if k in opt_float_fields:
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                        kwargs[k] = float(v)
+                elif k in opt_bool_fields:
+                    if isinstance(v, bool):
+                        kwargs[k] = v
+                elif k in opt_str_fields:
+                    if isinstance(v, str):
+                        kwargs[k] = v
+                elif k == "prev_distinct_maple_label":
+                    if isinstance(v, str):
+                        kwargs[k] = v
+                elif k in int_fields:
+                    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                        kwargs[k] = v
+            return cls(**kwargs)
         except (OSError, ValueError, TypeError):
             return cls()
 
     def save(self, path: Path | None = None) -> Path:
         st_path = path or default_state_path()
-        st_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = st_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, st_path)
+        atomic_write_text(st_path, json.dumps(asdict(self), indent=2) + "\n")
         return st_path
 
 
@@ -107,6 +140,7 @@ def update_and_compute_trend(
     snapshot: ScanSnapshot,
     state: MonitorState,
     mutate_state: bool = True,
+    history_cache_path: Path | None = None,
 ) -> TrendVerdict | None:
     """Compare current (maple_price, spot_price) against the previous distinct data match.
 
@@ -114,10 +148,10 @@ def update_and_compute_trend(
     Falls back to CGI's historical restock window on cold start before a second live tick arrives.
     """
     if snapshot.error or snapshot.maple_price is None or snapshot.spot_price is None:
-        sync_daily_history_cache(snapshot, write=False)
+        sync_daily_history_cache(snapshot, write=False, cache_path=history_cache_path)
         return None
 
-    sync_daily_history_cache(snapshot, write=mutate_state)
+    sync_daily_history_cache(snapshot, write=mutate_state, cache_path=history_cache_path)
 
     maple = round(snapshot.maple_price, 2)
     spot = round(snapshot.spot_price, 2)
@@ -322,14 +356,271 @@ def _window_key(snapshot: ScanSnapshot) -> str:
     return f"live-{day_bucket}"
 
 
+def compute_backoff_interval(
+    base_interval_sec: int,
+    consecutive_errors: int,
+    max_interval_sec: int = 300,
+) -> int:
+    """Bounded exponential backoff for long-uptime recovery during upstream outages."""
+    base = max(15, int(base_interval_sec))
+    errs = max(0, int(consecutive_errors))
+    if errs <= 0:
+        return base
+    factor = min(8, 2 ** min(errs - 1, 3))
+    return min(max(base, max_interval_sec), base * factor)
+
+
+def compute_diagnostics(
+    snapshot: ScanSnapshot,
+    state: MonitorState,
+    config: PulseConfig,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Compute structured anomaly, 14-day trend statistics, and source-health diagnostics."""
+    now_ts = now_epoch if now_epoch is not None else snapshot.timestamp_epoch
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    base_interval, mode = recommended_interval(now_dt, state, config)
+    drip_active, drip_rem = is_in_drip_watch(now_ts, state, config)
+    effective_interval = (
+        compute_backoff_interval(base_interval, state.consecutive_errors)
+        if snapshot.error
+        else base_interval
+    )
+
+    anomalies: list[dict[str, Any]] = []
+
+    def add_anomaly(code: str, severity: str, message: str, value: Any = None) -> None:
+        anomalies.append(
+            {
+                "code": code,
+                "severity": severity,
+                "message": message,
+                "value": value,
+            }
+        )
+
+    # 1. Source health & feed staleness / disagreement
+    if snapshot.cgi.ok and snapshot.bra.ok:
+        source_agreement = (
+            "AGREE"
+            if snapshot.cgi.in_stock == snapshot.bra.in_stock
+            else "DISAGREE"
+        )
+    elif snapshot.cgi.ok or snapshot.bra.ok:
+        source_agreement = "SINGLE_SOURCE"
+    else:
+        source_agreement = "NONE"
+
+    feed_ages: dict[str, float | None] = {
+        "cgi": round(max(0.0, now_ts - snapshot.cgi.checked_epoch), 1)
+        if snapshot.cgi.checked_epoch is not None
+        else None,
+        "bra": round(max(0.0, now_ts - snapshot.bra.checked_epoch), 1)
+        if snapshot.bra.checked_epoch is not None
+        else None,
+    }
+
+    if source_agreement == "DISAGREE":
+        add_anomaly(
+            "SOURCE_DISAGREEMENT",
+            "warn",
+            f"CGI (in_stock={snapshot.cgi.in_stock}) disagrees with BRA (in_stock={snapshot.bra.in_stock})",
+            {"cgi_in_stock": snapshot.cgi.in_stock, "bra_in_stock": snapshot.bra.in_stock},
+        )
+    elif source_agreement == "SINGLE_SOURCE":
+        failed = "BRA" if snapshot.cgi.ok else "CGI"
+        err_txt = snapshot.bra.error if failed == "BRA" else snapshot.cgi.error
+        add_anomaly(
+            "PARTIAL_FEED_OUTAGE",
+            "warn",
+            f"{failed} feed unavailable ({err_txt or 'error'}); running on single tracker",
+            failed,
+        )
+
+    for src_key, age_s in feed_ages.items():
+        if age_s is not None and age_s > 900.0:
+            add_anomaly(
+                "STALE_FEED",
+                "warn",
+                f"{src_key.upper()} feed timestamp is {age_s / 60.0:.1f} min old",
+                age_s,
+            )
+
+    if state.consecutive_errors >= 3:
+        add_anomaly(
+            "CONSECUTIVE_SCAN_ERRORS",
+            "error",
+            f"{state.consecutive_errors} consecutive scan errors recorded",
+            state.consecutive_errors,
+        )
+
+    # 2. Spread / Deal rating & premium anomalies
+    deal_rating = "UNKNOWN"
+    if snapshot.spread is not None:
+        sp = snapshot.spread
+        if sp.sticker_delta <= -0.005:
+            deal_rating = "STRONG_BUY"
+            add_anomaly(
+                "BELOW_SPOT_STICKER",
+                "opportunity",
+                f"Costco sticker (${sp.maple_price:,.2f}) is ${abs(sp.sticker_delta):,.2f} below gold spot",
+                sp.sticker_pct,
+            )
+        elif sp.net_pct <= -2.0:
+            deal_rating = "STRONG_BUY"
+            add_anomaly(
+                "DEEP_BELOW_SPOT_NET",
+                "opportunity",
+                f"Net price (${sp.net_price:,.2f}) is {abs(sp.net_pct):.2f}% below live gold spot",
+                sp.net_pct,
+            )
+        elif sp.net_delta <= -0.005:
+            deal_rating = "GOOD_VALUE"
+        elif sp.net_pct <= 1.0:
+            deal_rating = "FAIR"
+        else:
+            deal_rating = "EXPENSIVE"
+
+        if sp.sticker_pct >= 6.0:
+            add_anomaly(
+                "PREMIUM_SPIKE",
+                "warn",
+                f"Sticker premium is elevated at +{sp.sticker_pct:.2f}% over spot",
+                sp.sticker_pct,
+            )
+
+    if snapshot.spot_change_pct is not None and abs(snapshot.spot_change_pct) >= 2.5:
+        add_anomaly(
+            "SPOT_VOLATILITY_SPIKE",
+            "info",
+            f"Intraday gold spot swing of {snapshot.spot_change_pct:+.2f}%",
+            snapshot.spot_change_pct,
+        )
+
+    # 3. 14-day Trend & Z-Score Outlier Analytics
+    trend_14d: dict[str, Any] | None = None
+    valid_series = [
+        (idx, p)
+        for idx, p in enumerate(snapshot.daily_history_14d)
+        if p.price is not None and math.isfinite(p.price) and p.price > 0
+    ]
+    if valid_series:
+        prices = [float(p.price) for _, p in valid_series if p.price is not None]
+        n = len(prices)
+        min_p = min(prices)
+        max_p = max(prices)
+        mean_p = sum(prices) / n
+        variance = sum((v - mean_p) ** 2 for v in prices) / n if n > 1 else 0.0
+        stddev_p = math.sqrt(max(0.0, variance))
+        curr_p = (
+            float(snapshot.maple_price)
+            if (
+                snapshot.maple_price is not None
+                and isinstance(snapshot.maple_price, (int, float))
+                and math.isfinite(float(snapshot.maple_price))
+                and snapshot.maple_price > 0
+            )
+            else prices[-1]
+        )
+        range_usd = round(max_p - min_p, 2)
+        range_pos = round(((curr_p - min_p) / range_usd) * 100.0, 1) if range_usd >= 0.01 else 50.0
+        z_score = round((curr_p - mean_p) / stddev_p, 2) if stddev_p >= 0.01 else 0.0
+
+        # OLS linear slope (USD/day) across valid points
+        slope = 0.0
+        if n >= 2:
+            xs = [float(idx) for idx, _ in valid_series]
+            x_mean = sum(xs) / n
+            denom = sum((x - x_mean) ** 2 for x in xs)
+            if denom > 0:
+                slope = sum((x - x_mean) * (y - mean_p) for x, y in zip(xs, prices)) / denom
+        slope_r = round(slope, 2)
+        regime = "FALLING" if slope_r <= -1.0 else ("RISING" if slope_r >= 1.0 else "FLAT")
+
+        net_14d_usd = round(prices[-1] - prices[0], 2)
+        net_14d_pct = round((net_14d_usd / prices[0]) * 100.0, 2) if prices[0] > 0 else 0.0
+        observed_days = sum(1 for _, p in valid_series if p.observed)
+
+        trend_14d = {
+            "total_days": len(snapshot.daily_history_14d),
+            "observed_days": observed_days,
+            "min_price": round(min_p, 2),
+            "max_price": round(max_p, 2),
+            "mean_price": round(mean_p, 2),
+            "stddev_price": round(stddev_p, 2),
+            "range_usd": range_usd,
+            "range_position_pct": range_pos,
+            "z_score": z_score,
+            "net_change_usd": net_14d_usd,
+            "net_change_pct": net_14d_pct,
+            "slope_usd_per_day": slope_r,
+            "trend_regime": regime,
+        }
+
+        if n >= 3 and z_score <= -1.5:
+            add_anomaly(
+                "PRICE_DROP_OUTLIER",
+                "opportunity",
+                f"Maple price (${curr_p:,.2f}) is {abs(z_score):.2f}σ below 14-day mean (${mean_p:,.2f})",
+                z_score,
+            )
+        elif n >= 3 and z_score >= 1.5:
+            add_anomaly(
+                "PRICE_SURGE_OUTLIER",
+                "warn",
+                f"Maple price (${curr_p:,.2f}) is +{z_score:.2f}σ above 14-day mean (${mean_p:,.2f})",
+                z_score,
+            )
+
+    if snapshot.error:
+        health = "error"
+    elif source_agreement in ("DISAGREE", "SINGLE_SOURCE") or any(
+        a["severity"] in ("warn", "error") for a in anomalies
+    ):
+        health = "degraded"
+    else:
+        health = "ok"
+
+    diag = {
+        "health": health,
+        "deal_rating": deal_rating,
+        "cadence_mode": mode,
+        "recommended_interval_sec": effective_interval,
+        "drip_watch_active": drip_active,
+        "drip_remaining_sec": drip_rem,
+        "source_agreement": source_agreement,
+        "feed_ages_sec": feed_ages,
+        "state_health": {
+            "total_scans": state.total_scans,
+            "consecutive_errors": state.consecutive_errors,
+            "last_ok_epoch": state.last_ok_epoch,
+            "last_error": state.last_error,
+        },
+        "trend_14d": trend_14d,
+        "anomalies": anomalies,
+    }
+    snapshot.diagnostics = diag
+    return diag
+
+
 def evaluate_transition(
     snapshot: ScanSnapshot,
     state: MonitorState,
     config: PulseConfig,
+    history_cache_path: Path | None = None,
 ) -> list[AlertEvent]:
-    """Update MonitorState (including trend history) and return any AlertEvents to fire."""
+    """Update MonitorState (including trend history & error health) and return any AlertEvents."""
+    state.total_scans += 1
     if snapshot.error:
+        state.consecutive_errors += 1
+        state.last_error = snapshot.error
+        state.last_error_epoch = snapshot.timestamp_epoch
+        compute_diagnostics(snapshot, state, config)
         return []
+
+    state.consecutive_errors = 0
+    state.last_ok_epoch = snapshot.timestamp_epoch
+    state.last_error = None
 
     events: list[AlertEvent] = []
     drip_was_active, _ = is_in_drip_watch(snapshot.timestamp_epoch, state, config)
@@ -343,7 +634,12 @@ def evaluate_transition(
         and snapshot.maple_price < prev_live_maple - 0.01
     )
 
-    trend = update_and_compute_trend(snapshot, state, mutate_state=True)
+    trend = update_and_compute_trend(
+        snapshot,
+        state,
+        mutate_state=True,
+        history_cache_path=history_cache_path,
+    )
 
     if snapshot.maple_price is not None:
         state.last_maple_price = snapshot.maple_price
@@ -424,4 +720,5 @@ def evaluate_transition(
         state.was_net_below_spot = None
 
     state.was_in_stock = snapshot.in_stock
+    compute_diagnostics(snapshot, state, config)
     return events

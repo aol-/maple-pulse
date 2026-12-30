@@ -14,12 +14,17 @@ from maple_pulse.cli import main as cli_main
 from maple_pulse.models import PulseConfig, ScanSnapshot, SourceReading, compute_spread
 from maple_pulse.monitor import (
     MonitorState,
+    compute_backoff_interval,
+    compute_diagnostics,
     evaluate_transition,
     is_in_drip_watch,
     recommended_interval,
     update_and_compute_trend,
 )
+from maple_pulse.notifier import Notifier
 from maple_pulse.scanner import (
+    _http_get_text,
+    _to_float,
     extract_14d_daily_history,
     merge_readings,
     parse_bra_payload,
@@ -521,6 +526,261 @@ class DailyChart14dTests(unittest.TestCase):
         surf.flush()
         after = bytes(surf.get_data())
         self.assertNotEqual(before, after)
+        surf.finish()
+
+
+class LongUptimeResilienceAndDiagnosticsTests(unittest.TestCase):
+    def test_to_float_rejects_nan_inf_and_booleans(self) -> None:
+        self.assertIsNone(_to_float(float("nan")))
+        self.assertIsNone(_to_float(float("inf")))
+        self.assertIsNone(_to_float("-inf"))
+        self.assertIsNone(_to_float("NaN"))
+        self.assertIsNone(_to_float(True))
+        self.assertAlmostEqual(_to_float("$3,659.99") or 0.0, 3659.99, places=2)
+
+    def test_http_get_enforces_byte_cap_and_transient_retry(self) -> None:
+        class FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+
+            def read(self, n: int = -1) -> bytes:
+                return self._data if n < 0 else self._data[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+        # Oversized payload rejected before OOM
+        with patch("urllib.request.urlopen", return_value=FakeResp(b"x" * 2048)):
+            with self.assertRaises(ValueError):
+                _http_get_text("https://example.invalid/huge", max_bytes=1024, retries=0)
+
+        # Transient TimeoutError recovers on retry
+        calls = {"n": 0}
+
+        def flaky_open(_req, timeout=8.0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("transient timeout")
+            return FakeResp(b'{"ok":true}')
+
+        with patch("urllib.request.urlopen", side_effect=flaky_open):
+            body = _http_get_text("https://example.invalid/ok", retries=1, retry_delay_sec=0.01)
+        self.assertEqual(body, '{"ok":true}')
+        self.assertEqual(calls["n"], 2)
+
+    def test_backoff_and_error_recovery_state_tracking(self) -> None:
+        self.assertEqual(compute_backoff_interval(90, 0), 90)
+        self.assertEqual(compute_backoff_interval(90, 1), 90)
+        self.assertEqual(compute_backoff_interval(90, 2), 180)
+        self.assertEqual(compute_backoff_interval(90, 5, max_interval_sec=300), 300)
+
+        cfg = PulseConfig()
+        st = MonitorState()
+        err_snap = merge_readings(
+            SourceReading(source="CGI", ok=False, error="503"),
+            SourceReading(source="BRA", ok=False, error="timeout"),
+            cfg,
+            now_epoch=1000.0,
+        )
+        for i in range(3):
+            evaluate_transition(err_snap, st, cfg)
+        self.assertEqual(st.total_scans, 3)
+        self.assertEqual(st.consecutive_errors, 3)
+        self.assertIsNotNone(err_snap.diagnostics)
+        self.assertEqual(err_snap.diagnostics["health"], "error")
+        codes = {a["code"] for a in err_snap.diagnostics["anomalies"]}
+        self.assertIn("CONSECUTIVE_SCAN_ERRORS", codes)
+
+        # Recovery resets consecutive_errors to 0
+        ok_snap = merge_readings(
+            parse_cgi_html(SAMPLE_CGI_INSTOCK),
+            parse_bra_payload(SAMPLE_BRA_INSTOCK),
+            cfg,
+            now_epoch=1798575300.0,
+        )
+        evaluate_transition(ok_snap, st, cfg)
+        self.assertEqual(st.consecutive_errors, 0)
+        self.assertEqual(st.last_ok_epoch, 1798575300.0)
+        self.assertIsNone(st.last_error)
+
+    def test_diagnostics_14d_trend_and_anomalies(self) -> None:
+        cfg = PulseConfig(rewards_pct=4.0)
+        st = MonitorState()
+        pts = extract_14d_daily_history(SAMPLE_PRODUCT_DATA_HTML, days=14)
+        cgi = SourceReading(
+            source="CGI",
+            ok=True,
+            in_stock=True,
+            maple_price=3659.99,
+            checked_epoch=1798573000.0,
+            daily_history_14d=pts,
+        )
+        # Deliberately disagree with CGI + stale timestamp + sharp spot swing + below-spot sticker
+        bra = SourceReading(
+            source="BRA",
+            ok=True,
+            in_stock=False,
+            spot_price=3700.00,
+            spot_change_pct=-3.2,
+            checked_epoch=1798573000.0,
+        )
+        snap = merge_readings(cgi, bra, cfg, now_epoch=1798575500.0)
+        diag = compute_diagnostics(snap, st, cfg, now_epoch=1798575500.0)
+
+        self.assertEqual(diag["source_agreement"], "DISAGREE")
+        self.assertEqual(diag["deal_rating"], "STRONG_BUY")
+        self.assertIsNotNone(diag["trend_14d"])
+        self.assertEqual(diag["trend_14d"]["trend_regime"], "FALLING")
+        self.assertLess(diag["trend_14d"]["slope_usd_per_day"], 0.0)
+        self.assertLess(diag["trend_14d"]["z_score"], -1.5)
+        codes = {a["code"] for a in diag["anomalies"]}
+        self.assertIn("SOURCE_DISAGREEMENT", codes)
+        self.assertIn("STALE_FEED", codes)
+        self.assertIn("BELOW_SPOT_STICKER", codes)
+        self.assertIn("SPOT_VOLATILITY_SPIKE", codes)
+        self.assertIn("PRICE_DROP_OUTLIER", codes)
+
+    def test_status_json_includes_diagnostics_with_isolated_paths(self) -> None:
+        cfg = PulseConfig()
+        cgi = parse_cgi_html(SAMPLE_CGI_INSTOCK)
+        bra = parse_bra_payload(SAMPLE_BRA_INSTOCK)
+        snap = merge_readings(cgi, bra, cfg, now_epoch=1798575300.0)
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "config.json"
+            st_p = Path(td) / "state.json"
+            cfg.save(cfg_p)
+            MonitorState(total_scans=42, last_ok_epoch=1798575200.0).save(st_p)
+            buf = io.StringIO()
+            with patch("maple_pulse.cli.scan_once", return_value=snap), patch("sys.stdout", buf):
+                rc = cli_main(["status", "--json", "--config", str(cfg_p), "--state", str(st_p)])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertIn("diagnostics", parsed)
+            self.assertEqual(parsed["diagnostics"]["state_health"]["total_scans"], 42)
+            self.assertEqual(parsed["diagnostics"]["source_agreement"], "AGREE")
+
+    def test_wallpaper_surface_cache_bounds_and_chart_invalid_bounds(self) -> None:
+        import cairo
+        from maple_pulse.background_hud import (
+            _BASE_SURFACE_CACHE,
+            _load_base_surface,
+            clear_wallpaper_cache,
+        )
+        from maple_pulse.chart import draw_14d_price_chart
+        from maple_pulse.models import DailyPricePoint
+
+        clear_wallpaper_cache()
+        try:
+            # Populate 3 distinct solid fallback wallpapers -> cache bounded at 2
+            for color in ("#111111", "#222222", "#333333"):
+                surf = _load_base_surface("", fallback_color=color)
+                surf.finish()
+            self.assertLessEqual(len(_BASE_SURFACE_CACHE), 2)
+        finally:
+            clear_wallpaper_cache()
+            self.assertEqual(len(_BASE_SURFACE_CACHE), 0)
+
+        # Chart gracefully skips degenerate bounds / NaN values
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 64)
+        cr = cairo.Context(surf)
+        bad_pts = [DailyPricePoint(date_iso="2026-12-29", label="Dec 29", price=float("nan"), observed=True)]
+        draw_14d_price_chart(cr, 0, 0, 0, 0, bad_pts, u=1.0)
+        draw_14d_price_chart(cr, 0, 0, 64, 64, bad_pts, u=1.0)
+        surf.finish()
+
+    def test_notifier_reaps_helper_subprocesses(self) -> None:
+        notifier = Notifier()
+        notifier._spawn_helper(["/bin/true"])
+        notifier.close()
+        self.assertEqual(len(notifier._child_procs), 0)
+
+    def test_cycle2_state_history_isolation_type_guards_and_webhook_send(self) -> None:
+        from maple_pulse.models import AlertEvent
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Corrupt / wrong-typed / non-finite config & state recover cleanly without crashing
+            cfg_p = Path(td) / "bad_cfg.json"
+            cfg_p.write_text(
+                json.dumps(
+                    {
+                        "interval_sec": "fast",
+                        "rewards_pct": True,
+                        "bg_scale": float("nan") if False else "NaN",
+                        "bg_position": "invalid-corner",
+                        "sound_enabled": "yes",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_cfg = PulseConfig.load(cfg_p)
+            self.assertEqual(loaded_cfg.interval_sec, 90)
+            self.assertEqual(loaded_cfg.rewards_pct, 4.0)
+            self.assertEqual(loaded_cfg.bg_scale, 1.0)
+            self.assertEqual(loaded_cfg.bg_position, "top-right")
+            self.assertTrue(loaded_cfg.sound_enabled)
+
+            st_p = Path(td) / "bad_state.json"
+            st_p.write_text(
+                json.dumps(
+                    {
+                        "total_scans": None,
+                        "consecutive_errors": "oops",
+                        "was_in_stock": "true",
+                        "last_maple_price": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_st = MonitorState.load(st_p)
+            self.assertEqual(loaded_st.total_scans, 0)
+            self.assertEqual(loaded_st.consecutive_errors, 0)
+            self.assertIsNone(loaded_st.was_in_stock)
+            self.assertIsNone(loaded_st.last_maple_price)
+
+            # 2. compute_spread rejects NaN/Inf/bool and CLI rejects --rewards-pct nan
+            with self.assertRaises(ValueError):
+                compute_spread(3659.99, 3541.87, rewards_pct=float("nan"))
+            with self.assertRaises(ValueError):
+                compute_spread(float("inf"), 3541.87)
+            rc_nan = cli_main(["status", "--rewards-pct", "nan", "--config", str(cfg_p), "--state", str(st_p)])
+            self.assertEqual(rc_nan, 2)
+
+            # 3. --state isolates daily_history.json into state_path.parent (never touching live default cache)
+            iso_dir = Path(td) / "isolated"
+            iso_state = iso_dir / "state.json"
+            iso_hist = iso_dir / "daily_history.json"
+            pts = extract_14d_daily_history(SAMPLE_PRODUCT_DATA_HTML, days=14)
+            cgi = SourceReading(
+                source="CGI", ok=True, in_stock=True, maple_price=3659.99, checked_epoch=1798575200.0, daily_history_14d=pts
+            )
+            bra = parse_bra_payload(SAMPLE_BRA_INSTOCK)
+            snap = merge_readings(cgi, bra, loaded_cfg, now_epoch=1798575300.0)
+            evaluate_transition(snap, loaded_st, loaded_cfg, history_cache_path=iso_hist)
+            self.assertTrue(iso_hist.exists())
+
+            # 4. Headless webhook-only Notifier.send() returns True when webhook succeeds, rejects file:// URL
+            notifier = Notifier()
+            ev = AlertEvent(kind="test", title="Test", body="Body", url="https://example.invalid")
+            cfg_wh = PulseConfig(sound_enabled=False, webhook_url="https://hooks.example.invalid/abc")
+
+            class OkResp:
+                status = 204
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return None
+
+            with patch.object(notifier, "_send_desktop_cli", return_value=False), patch(
+                "urllib.request.urlopen", return_value=OkResp()
+            ):
+                self.assertTrue(notifier.send(ev, cfg_wh, prefer_gi=False))
+
+            self.assertFalse(notifier._send_webhook(ev, "file:///etc/passwd"))
 
 
 if __name__ == "__main__":

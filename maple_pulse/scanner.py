@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import html as html_lib
 import json
+import math
 import re
 import time
 from typing import Any, Callable
@@ -40,29 +41,62 @@ USER_AGENT = (
 )
 
 
-def _http_get_text(url: str, timeout: float = 8.0) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/json,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-            "Cache-Control": "no-cache",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-    return raw.decode("utf-8", errors="replace")
+MAX_HTTP_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap against runaway upstream payloads
+
+
+def _http_get_text(
+    url: str,
+    timeout: float = 8.0,
+    max_bytes: int = MAX_HTTP_BYTES,
+    retries: int = 1,
+    retry_delay_sec: float = 0.4,
+) -> str:
+    last_exc: Exception | None = None
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                "Cache-Control": "no-cache",
+                "Connection": "close",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError(f"Upstream response exceeded {max_bytes} byte safety cap")
+            return raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            # Only retry transient 5xx / 429 responses
+            if attempt + 1 < attempts and exc.code in (429, 500, 502, 503, 504):
+                time.sleep(retry_delay_sec)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(retry_delay_sec)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def _to_float(value: Any) -> float | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        num = float(value)
+        return num if math.isfinite(num) else None
     if isinstance(value, str):
         cleaned = value.replace("$", "").replace(",", "").strip()
         try:
-            return float(cleaned)
+            num = float(cleaned)
+            return num if math.isfinite(num) else None
         except ValueError:
             return None
     return None
@@ -672,8 +706,21 @@ def merge_readings(
     )
 
 
-def scan_once(config: PulseConfig) -> ScanSnapshot:
-    """Concurrently poll both public trackers and merge into a ScanSnapshot."""
+def scan_once(
+    config: PulseConfig,
+    executor: ThreadPoolExecutor | None = None,
+) -> ScanSnapshot:
+    """Concurrently poll both public trackers and merge into a ScanSnapshot.
+
+    Pass a persistent ThreadPoolExecutor from long-running loops to avoid per-tick thread churn.
+    """
+    if executor is not None:
+        fut_bra = executor.submit(fetch_bra_status, config)
+        fut_cgi = executor.submit(fetch_cgi_item, config)
+        bra = fut_bra.result()
+        cgi = fut_cgi.result()
+        return merge_readings(cgi=cgi, bra=bra, config=config)
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         fut_bra = pool.submit(fetch_bra_status, config)
         fut_cgi = pool.submit(fetch_cgi_item, config)

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import math
 import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 DEFAULT_SKU = "4201073060"
@@ -23,6 +25,26 @@ CGI_ITEM_URL_TEMPLATE = "https://costcogoldinventory.com/online-inventory/{item_
 PAXG_SPOT_URL = "https://api.coinbase.com/v2/prices/PAXG-USD/spot"
 
 
+def atomic_write_text(path: Path, content: str, mode: int | None = None) -> None:
+    """Atomically write UTF-8 text via a unique temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def default_config_path() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
@@ -33,6 +55,24 @@ def default_state_path() -> Path:
     xdg = os.environ.get("XDG_STATE_HOME")
     base = Path(xdg) if xdg else Path.home() / ".local" / "state"
     return base / "maple-pulse" / "state.json"
+
+
+def _coerce_typed_field(raw_val: Any, default_val: Any) -> Any:
+    """Validate/coerce loaded JSON field against dataclass default type (rejecting bool-as-number & NaN/Inf)."""
+    if isinstance(default_val, bool):
+        return raw_val if isinstance(raw_val, bool) else default_val
+    if isinstance(default_val, int):
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+            return default_val
+        return raw_val
+    if isinstance(default_val, float):
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            return default_val
+        fval = float(raw_val)
+        return fval if math.isfinite(fval) else default_val
+    if isinstance(default_val, str):
+        return raw_val if isinstance(raw_val, str) else default_val
+    return raw_val
 
 
 @dataclass
@@ -76,9 +116,20 @@ class PulseConfig:
                     data = loaded
             except (OSError, ValueError):
                 data = {}
-        valid_fields = {f for f in cls.__dataclass_fields__}
-        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        defaults = cls()
+        filtered: dict[str, Any] = {}
+        for k, v in data.items():
+            if k in cls.__dataclass_fields__:
+                filtered[k] = _coerce_typed_field(v, getattr(defaults, k))
         cfg = cls(**filtered)
+        cfg.interval_sec = max(15, cfg.interval_sec)
+        cfg.peak_interval_sec = max(15, cfg.peak_interval_sec)
+        cfg.drip_interval_sec = max(15, cfg.drip_interval_sec)
+        cfg.drip_window_sec = max(0, cfg.drip_window_sec)
+        cfg.http_timeout_sec = max(1.0, min(60.0, cfg.http_timeout_sec))
+        cfg.bg_scale = max(0.6, min(2.0, cfg.bg_scale))
+        if cfg.bg_position not in ("top-right", "bottom-right", "top-left", "bottom-left"):
+            cfg.bg_position = defaults.bg_position
         env_webhook = os.environ.get("MAPLE_PULSE_WEBHOOK_URL", "").strip()
         if env_webhook and not cfg.webhook_url:
             cfg.webhook_url = env_webhook
@@ -86,12 +137,8 @@ class PulseConfig:
 
     def save(self, path: Path | None = None) -> Path:
         cfg_path = path or default_config_path()
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(self)
-        # Do not persist webhook_url copied purely from env if empty/default
-        tmp_path = cfg_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, cfg_path)
+        atomic_write_text(cfg_path, json.dumps(payload, indent=2) + "\n")
         return cfg_path
 
 
@@ -128,6 +175,14 @@ def compute_spread(
     tax_pct: float = 0.0,
 ) -> SpreadVerdict:
     """Compare Costco sticker price and net-after-rewards price against 1 oz gold spot."""
+    for label, val in (
+        ("maple_price", maple_price),
+        ("spot_price", spot_price),
+        ("rewards_pct", rewards_pct),
+        ("tax_pct", tax_pct),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{label} must be a finite number")
     if spot_price <= 0:
         raise ValueError("spot_price must be positive")
     if maple_price <= 0:
@@ -237,6 +292,7 @@ class ScanSnapshot:
     bra: SourceReading
     trend: TrendVerdict | None = None
     daily_history_14d: list[DailyPricePoint] = field(default_factory=list)
+    diagnostics: dict[str, Any] | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -254,6 +310,7 @@ class ScanSnapshot:
             "spread": self.spread.to_dict() if self.spread else None,
             "trend": self.trend.to_dict() if self.trend else None,
             "daily_history_14d": [p.to_dict() for p in self.daily_history_14d],
+            "diagnostics": self.diagnostics,
             "cgi": self.cgi.to_dict(),
             "bra": self.bra.to_dict(),
             "error": self.error,

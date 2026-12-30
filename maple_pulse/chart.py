@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
+import functools
 import math
 
 from .models import DailyPricePoint
+
+_PANGO_MODS = None
+
+
+def _get_pango():
+    global _PANGO_MODS
+    if _PANGO_MODS is None:
+        import gi
+
+        gi.require_version("Pango", "1.0")
+        gi.require_version("PangoCairo", "1.0")
+        from gi.repository import Pango, PangoCairo
+
+        _PANGO_MODS = (Pango, PangoCairo)
+    return _PANGO_MODS
+
+
+@functools.lru_cache(maxsize=64)
+def _font_desc(family: str, weight: str, px_int: int):
+    Pango, _ = _get_pango()
+    return Pango.FontDescription.from_string(f"{family} {weight} {px_int}px")
 
 
 def _rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -18,15 +40,9 @@ def _rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
 
 
 def _measure_text(cr, text: str, px_size: float, weight: str = "Regular", family: str = "Sans") -> tuple[int, int]:
-    import gi
-
-    gi.require_version("Pango", "1.0")
-    gi.require_version("PangoCairo", "1.0")
-    from gi.repository import Pango, PangoCairo
-
+    _, PangoCairo = _get_pango()
     layout = PangoCairo.create_layout(cr)
-    desc = Pango.FontDescription.from_string(f"{family} {weight} {max(8, int(round(px_size)))}px")
-    layout.set_font_description(desc)
+    layout.set_font_description(_font_desc(family, weight, max(8, int(round(px_size)))))
     layout.set_text(text, -1)
     return layout.get_pixel_size()
 
@@ -42,15 +58,9 @@ def _draw_text(
     family: str = "Sans",
     align: str = "left",
 ) -> tuple[int, int]:
-    import gi
-
-    gi.require_version("Pango", "1.0")
-    gi.require_version("PangoCairo", "1.0")
-    from gi.repository import Pango, PangoCairo
-
+    _, PangoCairo = _get_pango()
     layout = PangoCairo.create_layout(cr)
-    desc = Pango.FontDescription.from_string(f"{family} {weight} {max(8, int(round(px_size)))}px")
-    layout.set_font_description(desc)
+    layout.set_font_description(_font_desc(family, weight, max(8, int(round(px_size)))))
     layout.set_text(text, -1)
     tw, th = layout.get_pixel_size()
     if align == "right":
@@ -79,6 +89,9 @@ def draw_14d_price_chart(
     """Render a crisp 14-day daily Maple Leaf price chart showing daily up/down moves."""
     import cairo
 
+    if not (math.isfinite(w) and math.isfinite(h) and math.isfinite(u)) or w <= 0 or h <= 0 or u <= 0:
+        return
+
     cr.save()
 
     # Header row: title + 14-day net change badge
@@ -92,7 +105,11 @@ def draw_14d_price_chart(
         weight="Bold",
     )
 
-    valid_pts = [(idx, pt) for idx, pt in enumerate(points) if pt.price is not None]
+    valid_pts = [
+        (idx, pt)
+        for idx, pt in enumerate(points)
+        if pt.price is not None and math.isfinite(pt.price) and pt.price > 0
+    ]
     if len(valid_pts) < 2:
         _draw_text(
             cr,

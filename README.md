@@ -12,11 +12,13 @@ Built for GNOME 50/51+ Wayland desktops with zero third-party PyPI dependencies.
 - **Live Gold Spot, Above/Below Verdict & Previous-Match Trend:** Displays real-time 1 troy oz `XAU/USD` spot price alongside explicit **`ABOVE SPOT`** / **`BELOW SPOT`** badges, **`PRICE DECREASED` / `INCREASED`** tracking vs. the previous Costco drop/scan, and **`CLOSER TO SPOT` / `FURTHER FROM SPOT`** spread-convergence badges with a center-zero visual gauge (including a previous-match ghost marker) for both sticker price and net cost (`0%` / `2%` / `4%` + optional state tax `%`).
 - **Instant Restock, Price-Drop & Below-Spot Notifications:** Fires critical desktop notifications (`libnotify` / `notify-send`) with a one-click **`Open Costco 4201073060`** action on restocks, live Costco price cuts, or net-below-spot flips, plus optional audio chime (`canberra-gtk-play`) and Discord/Slack webhooks (`--webhook-url` or `MAPLE_PULSE_WEBHOOK_URL`).
 - **Adaptive Peak & Drip-Watch Cadence:** Tightens scan cadence automatically during Costco's `11:00 AM–2:00 PM ET` peak restock window (`45s`) and switches to `30s` **Drip Watch** for 20 minutes right after a sellout to catch abandoned-cart releases.
+- **Long-Uptime Resilience & Leak-Free 24/7 Service (`v1.4.0`):** Caches unmodified base wallpaper Cairo surfaces (LRU-bounded with explicit `.finish()` cleanup on frame exit and eviction), caches Pango `FontDescription` objects, reaps helper subprocesses (`canberra-gtk-play` / `xdg-open`), reuses a single persistent `ThreadPoolExecutor`, enforces a 4 MiB HTTP response safety cap + transient 5xx/timeout retry, guards against `NaN`/`Inf` numeric feeds, writes state/config via `mkstemp` + `fsync` + atomic `os.replace`, and recovers cleanly from outages with bounded exponential backoff.
+- **Structured `status --json` Anomaly & Trend Diagnostics (`v1.4.0`):** Computes 14-day min/max/mean/stddev/z-score, OLS daily price slope (`FALLING`/`RISING`/`FLAT`), deal rating (`STRONG_BUY`/`GOOD_VALUE`/`FAIR`/`EXPENSIVE`), feed freshness & cross-source agreement, and structured anomaly flags (`BELOW_SPOT_STICKER`, `DEEP_BELOW_SPOT_NET`, `PREMIUM_SPIKE`, `PRICE_DROP_OUTLIER`, `SOURCE_DISAGREEMENT`, `STALE_FEED`, `PARTIAL_FEED_OUTAGE`, `SPOT_VOLATILITY_SPIKE`).
 
 ## Quick Start
 
 ```bash
-curl -fsSL https://labs.yuup.com/maple-pulse-v1.3.0.tar.gz | tar -xz
+curl -fsSL https://labs.yuup.com/maple-pulse-v1.4.0.tar.gz | tar -xz
 cd maple-pulse && ./install.sh
 ```
 

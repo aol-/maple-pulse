@@ -7,22 +7,57 @@ changes) so no floating window, taskbar icon, or Alt+Tab entry exists.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
+import functools
 import io
 import json
 import math
 import os
 from pathlib import Path
+import tempfile
 import time
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
 from .chart import draw_14d_price_chart
-from .models import PulseConfig, ScanSnapshot, default_config_path
+from .models import PulseConfig, ScanSnapshot, atomic_write_text, default_config_path
 from .monitor import ET_ZONE, MonitorState, is_in_drip_watch
 
 MANAGED_URI_MARKER = "maple-pulse/wallpaper-"
 GNOME_BG_SCHEMA = "org.gnome.desktop.background"
+_MAX_BASE_SURFACE_CACHE = 2
+_BASE_SURFACE_CACHE: "OrderedDict[tuple[str, int, int, str], Any]" = OrderedDict()
+_PANGO_MODS = None
+
+
+def _get_pango():
+    global _PANGO_MODS
+    if _PANGO_MODS is None:
+        import gi
+
+        gi.require_version("Pango", "1.0")
+        gi.require_version("PangoCairo", "1.0")
+        from gi.repository import Pango, PangoCairo
+
+        _PANGO_MODS = (Pango, PangoCairo)
+    return _PANGO_MODS
+
+
+@functools.lru_cache(maxsize=64)
+def _font_desc(family: str, weight: str, px_int: int):
+    Pango, _ = _get_pango()
+    return Pango.FontDescription.from_string(f"{family} {weight} {px_int}px")
+
+
+def clear_wallpaper_cache() -> None:
+    """Explicitly finish() and release all cached base Cairo surfaces."""
+    while _BASE_SURFACE_CACHE:
+        _, surf = _BASE_SURFACE_CACHE.popitem(last=False)
+        try:
+            surf.finish()
+        except Exception:
+            pass
 
 
 def default_wallpaper_backup_path() -> Path:
@@ -67,10 +102,7 @@ def sync_original_wallpaper_backup(
             changed = True
 
     if changed or not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_write_text(path, json.dumps(stored, indent=2) + "\n")
     return stored
 
 
@@ -126,13 +158,27 @@ def _uri_to_local_path(uri: str) -> Path | None:
     return p if p.exists() else None
 
 
-def _load_base_surface(uri: str, fallback_color: str = "#0b1014"):
-    """Load the user's base wallpaper into a fresh writable ARGB32 Cairo surface."""
+def _get_cached_base_surface(uri: str, fallback_color: str = "#0b1014"):
+    """Load and cache the unmodified base wallpaper surface keyed by (path, mtime_ns, size)."""
     import cairo
 
     src_path = _uri_to_local_path(uri)
-    loaded_surface = None
+    cache_key: tuple[str, int, int, str]
+    if src_path is not None and src_path.is_file():
+        try:
+            st = src_path.stat()
+            cache_key = (str(src_path), st.st_mtime_ns, st.st_size, "")
+        except OSError:
+            cache_key = ("", 0, 0, fallback_color)
+    else:
+        cache_key = ("", 0, 0, fallback_color)
 
+    cached = _BASE_SURFACE_CACHE.get(cache_key)
+    if cached is not None:
+        _BASE_SURFACE_CACHE.move_to_end(cache_key)
+        return cached
+
+    loaded_surface = None
     if src_path is not None and src_path.is_file():
         if src_path.suffix.lower() == ".png":
             try:
@@ -149,23 +195,53 @@ def _load_base_surface(uri: str, fallback_color: str = "#0b1014"):
                 pb = GdkPixbuf.Pixbuf.new_from_file(str(src_path))
                 ok, png_bytes = pb.save_to_bufferv("png", [], [])
                 if ok and png_bytes:
-                    loaded_surface = cairo.ImageSurface.create_from_png(io.BytesIO(png_bytes))
+                    with io.BytesIO(png_bytes) as png_stream:
+                        loaded_surface = cairo.ImageSurface.create_from_png(png_stream)
             except Exception:
                 loaded_surface = None
 
     if loaded_surface is not None:
-        w, h = loaded_surface.get_width(), loaded_surface.get_height()
-        out = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
-        cr = cairo.Context(out)
-        cr.set_source_surface(loaded_surface, 0, 0)
+        try:
+            w, h = loaded_surface.get_width(), loaded_surface.get_height()
+            base = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+            cr = cairo.Context(base)
+            cr.set_source_surface(loaded_surface, 0, 0)
+            cr.paint()
+        finally:
+            try:
+                loaded_surface.finish()
+            except Exception:
+                pass
+    else:
+        # Fallback solid wallpaper matching native 4K 16:9
+        base = cairo.ImageSurface(cairo.FORMAT_ARGB32, 3840, 2160)
+        cr = cairo.Context(base)
+        r, g, b = _parse_hex_rgb(fallback_color)
+        cr.set_source_rgb(r, g, b)
         cr.paint()
-        return out
 
-    # Fallback solid wallpaper matching native 4K 16:9
-    out = cairo.ImageSurface(cairo.FORMAT_ARGB32, 3840, 2160)
+    _BASE_SURFACE_CACHE[cache_key] = base
+    while len(_BASE_SURFACE_CACHE) > _MAX_BASE_SURFACE_CACHE:
+        _, evicted = _BASE_SURFACE_CACHE.popitem(last=False)
+        try:
+            evicted.finish()
+        except Exception:
+            pass
+    return base
+
+
+def _load_base_surface(uri: str, fallback_color: str = "#0b1014"):
+    """Clone the cached base wallpaper into a fresh writable ARGB32 Cairo surface.
+
+    Callers should invoke surface.finish() once finished to release native pixel memory immediately.
+    """
+    import cairo
+
+    base = _get_cached_base_surface(uri, fallback_color=fallback_color)
+    w, h = base.get_width(), base.get_height()
+    out = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
     cr = cairo.Context(out)
-    r, g, b = _parse_hex_rgb(fallback_color)
-    cr.set_source_rgb(r, g, b)
+    cr.set_source_surface(base, 0, 0)
     cr.paint()
     return out
 
@@ -208,15 +284,9 @@ def _draw_text(
     family: str = "Sans",
     align_right: bool = False,
 ) -> tuple[int, int]:
-    import gi
-
-    gi.require_version("Pango", "1.0")
-    gi.require_version("PangoCairo", "1.0")
-    from gi.repository import Pango, PangoCairo
-
+    _, PangoCairo = _get_pango()
     layout = PangoCairo.create_layout(cr)
-    desc = Pango.FontDescription.from_string(f"{family} {weight} {max(8, int(round(px_size)))}px")
-    layout.set_font_description(desc)
+    layout.set_font_description(_font_desc(family, weight, max(8, int(round(px_size)))))
     layout.set_text(text, -1)
     tw, th = layout.get_pixel_size()
     draw_x = x - tw if align_right else x
@@ -229,15 +299,9 @@ def _draw_text(
 
 
 def _measure_text(cr, text: str, px_size: float, weight: str = "Regular", family: str = "Sans") -> tuple[int, int]:
-    import gi
-
-    gi.require_version("Pango", "1.0")
-    gi.require_version("PangoCairo", "1.0")
-    from gi.repository import Pango, PangoCairo
-
+    _, PangoCairo = _get_pango()
     layout = PangoCairo.create_layout(cr)
-    desc = Pango.FontDescription.from_string(f"{family} {weight} {max(8, int(round(px_size)))}px")
-    layout.set_font_description(desc)
+    layout.set_font_description(_font_desc(family, weight, max(8, int(round(px_size)))))
     layout.set_text(text, -1)
     return layout.get_pixel_size()
 
@@ -693,22 +757,41 @@ def render_hud_on_surface(
 
 
 def _write_surface_png_atomic(surface, out_path: Path) -> None:
-    from gi.repository import Gio
-
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    buf = io.BytesIO()
-    surface.write_to_png(buf)
-    png_bytes = buf.getvalue()
-    # Gio.File.replace_contents atomically replaces and emits CHANGES_DONE_HINT
-    # so GNOME Shell's BackgroundCache file monitor live-reloads cleanly.
-    gfile = Gio.File.new_for_path(str(out_path))
-    gfile.replace_contents(
-        png_bytes,
-        None,
-        False,
-        Gio.FileCreateFlags.REPLACE_DESTINATION,
-        None,
-    )
+    with io.BytesIO() as buf:
+        surface.write_to_png(buf)
+        png_bytes = buf.getvalue()
+
+    try:
+        from gi.repository import Gio
+
+        # Gio.File.replace_contents atomically replaces and emits CHANGES_DONE_HINT
+        # so GNOME Shell's BackgroundCache file monitor live-reloads cleanly.
+        gfile = Gio.File.new_for_path(str(out_path))
+        gfile.replace_contents(
+            png_bytes,
+            None,
+            False,
+            Gio.FileCreateFlags.REPLACE_DESTINATION,
+            None,
+        )
+        return
+    except Exception:
+        pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(png_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def update_desktop_background(
@@ -739,18 +822,30 @@ def update_desktop_background(
     dark_src = orig.get("picture_uri_dark") or orig.get("picture_uri") or ""
     light_src = orig.get("picture_uri") or orig.get("picture_uri_dark") or ""
 
-    # Render dark wallpaper
+    # Render dark wallpaper (explicitly finish() native Cairo buffer on exit)
     dark_surf = _load_base_surface(dark_src, fallback_color=fallback_color)
-    render_hud_on_surface(dark_surf, snap, state, config, mode_label=mode_label)
-    _write_surface_png_atomic(dark_surf, dark_out)
+    try:
+        render_hud_on_surface(dark_surf, snap, state, config, mode_label=mode_label)
+        _write_surface_png_atomic(dark_surf, dark_out)
+    finally:
+        try:
+            dark_surf.finish()
+        except Exception:
+            pass
     written["dark"] = dark_out
 
     if light_src == dark_src:
         light_target_uri = dark_out.as_uri()
     else:
         light_surf = _load_base_surface(light_src, fallback_color=fallback_color)
-        render_hud_on_surface(light_surf, snap, state, config, mode_label=mode_label)
-        _write_surface_png_atomic(light_surf, light_out)
+        try:
+            render_hud_on_surface(light_surf, snap, state, config, mode_label=mode_label)
+            _write_surface_png_atomic(light_surf, light_out)
+        finally:
+            try:
+                light_surf.finish()
+            except Exception:
+                pass
         written["light"] = light_out
         light_target_uri = light_out.as_uri()
 
