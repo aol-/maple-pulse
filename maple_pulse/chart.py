@@ -85,8 +85,10 @@ def draw_14d_price_chart(
     h: float,
     points: list[DailyPricePoint],
     u: float = 1.0,
+    title: str = "14-DAY MAPLE DAILY PRICE",
+    compact: bool = False,
 ) -> None:
-    """Render a crisp 14-day daily Maple Leaf price chart showing daily up/down moves."""
+    """Render a crisp 14-day daily coin price chart showing daily up/down moves."""
     import cairo
 
     if not (math.isfinite(w) and math.isfinite(h) and math.isfinite(u)) or w <= 0 or h <= 0 or u <= 0:
@@ -97,10 +99,10 @@ def draw_14d_price_chart(
     # Header row: title + 14-day net change badge
     _draw_text(
         cr,
-        "14-DAY MAPLE DAILY PRICE",
+        title,
         x,
         y + 1.0 * u,
-        9.4 * u,
+        (8.6 if compact else 9.4) * u,
         (0.54, 0.70, 0.61, 0.96),
         weight="Bold",
     )
@@ -382,10 +384,10 @@ def draw_14d_price_chart(
     leg_y = x_lbl_y + 13.0 * u
     lx = plot_x
     for dot_col, label, is_dash in (
-        ((0.13, 0.86, 0.59, 1.0), "Price Down", False),
-        ((0.98, 0.52, 0.30, 1.0), "Price Up", False),
-        ((0.98, 0.76, 0.18, 1.0), "Steady Drop", False),
-        ((0.62, 0.72, 0.67, 0.70), "OOS Carry", True),
+        ((0.13, 0.86, 0.59, 1.0), "Down" if compact else "Price Down", False),
+        ((0.98, 0.52, 0.30, 1.0), "Up" if compact else "Price Up", False),
+        ((0.98, 0.76, 0.18, 1.0), "Steady" if compact else "Steady Drop", False),
+        ((0.62, 0.72, 0.67, 0.70), "OOS" if compact else "OOS Carry", True),
     ):
         if is_dash:
             cr.save()

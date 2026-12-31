@@ -1,4 +1,4 @@
-"""Command-line interface for Maple Pulse (desktop-bg, widget, status, daemon, restore-wallpaper)."""
+"""Command-line interface for Maple Pulse (dual-coin Maple Leaf & American Buffalo tracker)."""
 
 from __future__ import annotations
 
@@ -16,25 +16,25 @@ import time
 from typing import Sequence
 
 from . import APP_ID, __version__
-from .models import AlertEvent, PulseConfig, ScanSnapshot
+from .models import COIN_TARGETS, AlertEvent, MultiScanSnapshot, PulseConfig, ScanSnapshot
 from .monitor import (
     ET_ZONE,
     MonitorState,
+    MultiMonitorState,
     compute_backoff_interval,
     compute_diagnostics,
+    evaluate_multi_transition,
     evaluate_transition,
     format_spread_summary,
-    recommended_interval,
+    recommended_multi_interval,
     update_and_compute_trend,
 )
 from .notifier import Notifier
-from .scanner import scan_once
+from .scanner import scan_all, scan_once
 
 
-def _print_status_table(snap: ScanSnapshot, config: PulseConfig) -> None:
-    et_ts = datetime.fromtimestamp(snap.timestamp_epoch, tz=timezone.utc).astimezone(ET_ZONE)
-    print(f"Maple Pulse v{__version__} — {config.product_name} (SKU {config.sku} / Item {config.item_id})")
-    print(f"Checked : {et_ts.strftime('%Y-%m-%d %I:%M:%S %p ET')}")
+def _print_coin_section(snap: ScanSnapshot, config: PulseConfig) -> None:
+    print(f"── {snap.short_name} (SKU {snap.sku} / Item {snap.item_id}) ──")
     if snap.error:
         print(f"Status  : ERROR — {snap.error}")
         return
@@ -46,19 +46,11 @@ def _print_status_table(snap: ScanSnapshot, config: PulseConfig) -> None:
     elif snap.last_drop_summary:
         print(f"Last    : {snap.last_drop_summary}")
 
-    if snap.spot_price is not None:
-        chg_part = (
-            f" ({snap.spot_change_pct:+.2f}% today)" if snap.spot_change_pct is not None else ""
-        )
-        print(f"Spot    : ${snap.spot_price:,.2f}/oz{chg_part} [{snap.spot_source}]")
-    else:
-        print("Spot    : unavailable")
-
     if snap.maple_price is not None:
         label = "live" if snap.price_is_live else "last listed"
-        print(f"Maple   : ${snap.maple_price:,.2f} ({label})")
+        print(f"Price   : ${snap.maple_price:,.2f} ({label})")
     else:
-        print("Maple   : unavailable")
+        print("Price   : unavailable")
 
     if snap.spread is not None:
         sp = snap.spread
@@ -107,10 +99,35 @@ def _print_status_table(snap: ScanSnapshot, config: PulseConfig) -> None:
             f"Health  : {str(diag.get('health', 'ok')).upper()} | Deal={diag.get('deal_rating', 'UNKNOWN')} "
             f"| Sources={diag.get('source_agreement', 'UNKNOWN')}"
         )
-        anoms = diag.get("anomalies") or []
-        if anoms:
-            print("Alerts  : " + "; ".join(f"[{a['severity'].upper()}] {a['code']}: {a['message']}" for a in anoms))
-    print(f"Costco  : {config.product_url}")
+    print(f"Costco  : {snap.product_url}")
+
+
+def _print_status_table(snap: ScanSnapshot, config: PulseConfig) -> None:
+    et_ts = datetime.fromtimestamp(snap.timestamp_epoch, tz=timezone.utc).astimezone(ET_ZONE)
+    print(f"Maple Pulse v{__version__} — {snap.product_name}")
+    print(f"Checked : {et_ts.strftime('%Y-%m-%d %I:%M:%S %p ET')}")
+    if snap.spot_price is not None:
+        chg_part = (
+            f" ({snap.spot_change_pct:+.2f}% today)" if snap.spot_change_pct is not None else ""
+        )
+        print(f"Spot    : ${snap.spot_price:,.2f}/oz{chg_part} [{snap.spot_source}]")
+    _print_coin_section(snap, config)
+
+
+def _print_multi_status_table(multi: MultiScanSnapshot, config: PulseConfig) -> None:
+    et_ts = datetime.fromtimestamp(multi.timestamp_epoch, tz=timezone.utc).astimezone(ET_ZONE)
+    print(f"Maple & Buffalo Pulse v{__version__} — Costco 1 oz .9999 Sovereign Gold Tracker")
+    print(f"Checked : {et_ts.strftime('%Y-%m-%d %I:%M:%S %p ET')}")
+    if multi.spot_price is not None:
+        chg_part = (
+            f" ({multi.spot_change_pct:+.2f}% today)" if multi.spot_change_pct is not None else ""
+        )
+        print(f"Spot    : ${multi.spot_price:,.2f}/oz{chg_part} [{multi.spot_source}]")
+    else:
+        print("Spot    : unavailable")
+    for snap in multi.coins.values():
+        print()
+        _print_coin_section(snap, config)
 
 
 def _run_background_loop(
@@ -119,7 +136,9 @@ def _run_background_loop(
     once: bool = False,
     state_path: Path | None = None,
 ) -> int:
-    state = MonitorState.load(state_path)
+    multi_path = (state_path.parent / "multi_state.json") if state_path is not None else None
+    cache_dir = state_path.parent if state_path is not None else None
+    mstate = MultiMonitorState.load(path=multi_path, legacy_maple_path=state_path)
     notifier = Notifier()
     stop_flag = False
 
@@ -138,60 +157,62 @@ def _run_background_loop(
         update_bg_fn = update_desktop_background
         clear_cache_fn = clear_wallpaper_cache
 
-    history_cache_path = (state_path.parent / "daily_history.json") if state_path is not None else None
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         try:
             while not stop_flag:
                 try:
-                    snap = scan_once(config, executor=pool)
-                    events = evaluate_transition(
-                        snap,
-                        state,
-                        config,
-                        history_cache_path=history_cache_path,
-                    )
+                    multi = scan_all(config, keys=("maple", "buffalo"), executor=pool)
+                    events = evaluate_multi_transition(multi, mstate, config, cache_dir=cache_dir)
                     try:
-                        state.save(state_path)
+                        mstate.save(multi_path)
                     except OSError as save_exc:
                         print(f"State save warning: {save_exc}", file=sys.stderr, flush=True)
 
                     now_utc = datetime.now(timezone.utc)
-                    base_interval, mode = recommended_interval(now_utc, state, config)
+                    base_interval, mode = recommended_multi_interval(now_utc, mstate, config)
+                    all_err = all(s.error is not None for s in multi.coins.values())
+                    max_errs = max((mstate.get(k).consecutive_errors for k in multi.coins), default=0)
                     interval_sec = (
-                        compute_backoff_interval(base_interval, state.consecutive_errors)
-                        if snap.error
+                        compute_backoff_interval(base_interval, max_errs)
+                        if all_err
                         else base_interval
                     )
 
                     if update_bg_fn is not None:
                         try:
-                            update_bg_fn(snap, state, config, mode_label=mode)
+                            update_bg_fn(multi, mstate, config, mode_label=mode)
                         except Exception as exc:
                             print(f"Wallpaper HUD render error: {exc}", file=sys.stderr, flush=True)
 
                     for ev in events:
                         notifier.send(ev, config, prefer_gi=False)
 
-                    stock_str = "IN_STOCK" if snap.in_stock else "OUT_OF_STOCK"
-                    spread_str = format_spread_summary(snap, config)
                     tag = "BG-HUD" if render_wallpaper else "DAEMON"
-                    err_note = f" errs={state.consecutive_errors}" if state.consecutive_errors else ""
+                    summary_parts = []
+                    for key, snap in multi.coins.items():
+                        st_lbl = "ERR" if snap.error else ("IN" if snap.in_stock else "OUT")
+                        pr_lbl = f"${snap.maple_price:,.0f}" if snap.maple_price else "—"
+                        summary_parts.append(f"{key}={st_lbl}({pr_lbl})")
+                    spot_lbl = f"${multi.spot_price:,.2f}" if multi.spot_price else "—"
                     print(
                         f"[{now_utc.astimezone(ET_ZONE).strftime('%H:%M:%S ET')}] [{tag}] "
-                        f"{stock_str} | {spread_str} | mode={mode}{err_note} next={interval_sec}s",
+                        f"spot={spot_lbl} | {' '.join(summary_parts)} | mode={mode} next={interval_sec}s",
                         flush=True,
                     )
                     if once:
-                        return 0 if snap.error is None else 1
+                        return 0 if not all_err else 1
                 except Exception as loop_exc:
-                    state.consecutive_errors += 1
-                    state.last_error = str(loop_exc)
-                    state.last_error_epoch = time.time()
+                    for key in ("maple", "buffalo"):
+                        st = mstate.get(key)
+                        st.consecutive_errors += 1
+                        st.last_error = str(loop_exc)
+                        st.last_error_epoch = time.time()
                     try:
-                        state.save(state_path)
+                        mstate.save(multi_path)
                     except OSError:
                         pass
-                    interval_sec = compute_backoff_interval(config.interval_sec, state.consecutive_errors)
+                    max_errs = max((mstate.get(k).consecutive_errors for k in ("maple", "buffalo")), default=1)
+                    interval_sec = compute_backoff_interval(config.interval_sec, max_errs)
                     print(
                         f"Scan loop recovered from unexpected error ({loop_exc}); retrying in {interval_sec}s",
                         file=sys.stderr,
@@ -276,7 +297,7 @@ def _apply_common_overrides(cfg: PulseConfig, args: argparse.Namespace) -> Pulse
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="maple-pulse",
-        description="Costco 2027 1 oz Gold Maple Leaf windowless desktop-background HUD, CLI & restock notifier.",
+        description="Costco 1 oz Gold Maple Leaf & American Buffalo desktop-background HUD, CLI & restock notifier.",
     )
     parser.add_argument("--version", action="version", version=f"maple-pulse {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -284,8 +305,8 @@ def build_parser() -> argparse.ArgumentParser:
     def add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--config", help="Optional path to config.json override")
         p.add_argument("--state", help="Optional path to state.json override")
-        p.add_argument("--sku", help="Costco product SKU (default: 4201073060)")
-        p.add_argument("--item-id", help="Tracker item ID (default: 2135824)")
+        p.add_argument("--sku", help="Costco product SKU override (Maple single-coin mode)")
+        p.add_argument("--item-id", help="Tracker item ID override (Maple single-coin mode)")
         p.add_argument("--rewards-pct", type=float, help="Rewards cashback %% (default: 4.0)")
         p.add_argument("--tax-pct", type=float, help="State sales tax %% (default: 0.0)")
         p.add_argument("--interval", type=int, help="Standard scan interval in seconds (default: 90)")
@@ -295,7 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bg = sub.add_parser(
         "desktop-bg",
-        help="Integrate HUD directly into the GNOME desktop background (no window) + restock alerts",
+        help="Integrate dual-coin HUD directly into the GNOME desktop background (no window) + alerts",
     )
     add_common(p_bg)
     p_bg.add_argument(
@@ -310,7 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bg.add_argument("--once", action="store_true", help="Render once and exit")
 
-    p_widget = sub.add_parser("widget", help="Open optional interactive GTK4 + Libadwaita window")
+    p_widget = sub.add_parser("widget", help="Open optional interactive GTK4 + Libadwaita dual-coin window")
     add_common(p_widget)
     p_widget.add_argument(
         "--background",
@@ -325,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Run a one-shot scan and print stock + spot spread")
     add_common(p_status)
+    p_status.add_argument("--coin", choices=["all", "maple", "buffalo"], default="all", help="Coin(s) to check (default: all)")
     p_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_daemon = sub.add_parser("daemon", help="Run headless background restock scanner & notifier (no wallpaper edit)")
@@ -364,7 +386,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cfg_path = Path(args.config) if getattr(args, "config", None) else None
     state_path = Path(args.state) if getattr(args, "state", None) else None
-    history_cache_path = (state_path.parent / "daily_history.json") if state_path is not None else None
+    multi_path = (state_path.parent / "multi_state.json") if state_path is not None else None
+    cache_dir = state_path.parent if state_path is not None else None
+
     try:
         cfg = _apply_common_overrides(PulseConfig.load(cfg_path), args)
     except ValueError as exc:
@@ -372,28 +396,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if cmd == "status":
-        snap = scan_once(cfg)
-        st = MonitorState.load(state_path)
-        update_and_compute_trend(snap, st, mutate_state=False, history_cache_path=history_cache_path)
-        compute_diagnostics(snap, st, cfg)
+        coin_sel = getattr(args, "coin", "all")
+        if coin_sel in ("maple", "buffalo"):
+            tgt = COIN_TARGETS[coin_sel]
+            snap = scan_once(cfg, target=tgt)
+            mstate = MultiMonitorState.load(path=multi_path, legacy_maple_path=state_path)
+            st = mstate.get(coin_sel)
+            h_path = (
+                (cache_dir / ("daily_history.json" if coin_sel == "maple" else f"daily_history_{coin_sel}.json"))
+                if cache_dir is not None
+                else None
+            )
+            update_and_compute_trend(snap, st, mutate_state=False, history_cache_path=h_path)
+            compute_diagnostics(snap, st, cfg)
+            if getattr(args, "json", False):
+                print(json.dumps(snap.to_dict(), indent=2))
+            else:
+                _print_status_table(snap, cfg)
+            return 0 if snap.error is None else 1
+
+        multi = scan_all(cfg, keys=("maple", "buffalo"))
+        mstate = MultiMonitorState.load(path=multi_path, legacy_maple_path=state_path)
+        for key, snap in multi.coins.items():
+            st = mstate.get(key)
+            h_path = (
+                (cache_dir / ("daily_history.json" if key == "maple" else f"daily_history_{key}.json"))
+                if cache_dir is not None
+                else None
+            )
+            update_and_compute_trend(snap, st, mutate_state=False, history_cache_path=h_path)
+            compute_diagnostics(snap, st, cfg)
         if getattr(args, "json", False):
-            print(json.dumps(snap.to_dict(), indent=2))
+            print(json.dumps(multi.to_dict(), indent=2))
         else:
-            _print_status_table(snap, cfg)
-        return 0 if snap.error is None else 1
+            _print_multi_status_table(multi, cfg)
+        return 0 if any(s.error is None for s in multi.coins.values()) else 1
 
     if cmd == "test-notify":
-        snap = scan_once(cfg)
-        body = (
-            format_spread_summary(snap, cfg)
-            if snap.error is None
-            else "Test notification from Maple Pulse."
-        )
+        multi = scan_all(cfg, keys=("maple", "buffalo"))
+        body_lines = [
+            f"{s.short_name}: {format_spread_summary(s, cfg)}"
+            for s in multi.coins.values()
+        ]
         ev = AlertEvent(
             kind="test",
-            title="🔔 Maple Pulse Test Alert (SKU 4201073060)",
-            body=body,
-            url=cfg.product_url,
+            title="🔔 Maple & Buffalo Pulse Test Alert",
+            body="\n".join(body_lines),
+            url=COIN_TARGETS["maple"].product_url,
+            action_label="Open Costco Maple",
         )
         ok = Notifier().send(ev, cfg, prefer_gi=False)
         print("Test notification sent." if ok else "Notification backend unavailable.")

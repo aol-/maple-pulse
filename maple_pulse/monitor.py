@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import math
@@ -13,18 +13,23 @@ from zoneinfo import ZoneInfo
 from .models import (
     AlertEvent,
     DailyPricePoint,
+    MultiScanSnapshot,
     PulseConfig,
     ScanSnapshot,
     TrendVerdict,
     atomic_write_text,
+    default_multi_state_path,
     default_state_path,
 )
 
 ET_ZONE = ZoneInfo("America/New_York")
 
 
-def default_history_cache_path() -> Path:
-    return default_state_path().parent / "daily_history.json"
+def default_history_cache_path(coin_key: str = "maple") -> Path:
+    parent = default_state_path().parent
+    if coin_key == "maple":
+        return parent / "daily_history.json"
+    return parent / f"daily_history_{coin_key}.json"
 
 
 def sync_daily_history_cache(
@@ -33,7 +38,7 @@ def sync_daily_history_cache(
     cache_path: Path | None = None,
 ) -> list[DailyPricePoint]:
     """Persist fresh 14-day daily price points or hydrate from cache if CGI hiccuped."""
-    path = cache_path or default_history_cache_path()
+    path = cache_path or default_history_cache_path(snapshot.coin_key or "maple")
     if snapshot.daily_history_14d:
         if write:
             try:
@@ -84,6 +89,44 @@ class MonitorState:
     last_error_epoch: float | None = None
 
     @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "MonitorState":
+        opt_float_fields = {
+            "last_in_stock_epoch",
+            "sellout_epoch",
+            "last_maple_price",
+            "cur_match_maple_price",
+            "cur_match_spot_price",
+            "cur_match_epoch",
+            "prev_match_maple_price",
+            "prev_match_spot_price",
+            "prev_match_epoch",
+            "prev_distinct_maple_price",
+            "last_ok_epoch",
+            "last_error_epoch",
+        }
+        opt_bool_fields = {"was_in_stock", "was_net_below_spot"}
+        opt_str_fields = {"last_alerted_window_key", "last_error"}
+        int_fields = {"total_scans", "consecutive_errors"}
+        kwargs: dict[str, Any] = {}
+        for k, v in raw.items():
+            if k in opt_float_fields:
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    kwargs[k] = float(v)
+            elif k in opt_bool_fields:
+                if isinstance(v, bool):
+                    kwargs[k] = v
+            elif k in opt_str_fields:
+                if isinstance(v, str):
+                    kwargs[k] = v
+            elif k == "prev_distinct_maple_label":
+                if isinstance(v, str):
+                    kwargs[k] = v
+            elif k in int_fields:
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    kwargs[k] = v
+        return cls(**kwargs)
+
+    @classmethod
     def load(cls, path: Path | None = None) -> "MonitorState":
         st_path = path or default_state_path()
         if not st_path.exists():
@@ -92,47 +135,51 @@ class MonitorState:
             raw = json.loads(st_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return cls()
-            opt_float_fields = {
-                "last_in_stock_epoch",
-                "sellout_epoch",
-                "last_maple_price",
-                "cur_match_maple_price",
-                "cur_match_spot_price",
-                "cur_match_epoch",
-                "prev_match_maple_price",
-                "prev_match_spot_price",
-                "prev_match_epoch",
-                "prev_distinct_maple_price",
-                "last_ok_epoch",
-                "last_error_epoch",
-            }
-            opt_bool_fields = {"was_in_stock", "was_net_below_spot"}
-            opt_str_fields = {"last_alerted_window_key", "last_error"}
-            int_fields = {"total_scans", "consecutive_errors"}
-            kwargs: dict[str, Any] = {}
-            for k, v in raw.items():
-                if k in opt_float_fields:
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                        kwargs[k] = float(v)
-                elif k in opt_bool_fields:
-                    if isinstance(v, bool):
-                        kwargs[k] = v
-                elif k in opt_str_fields:
-                    if isinstance(v, str):
-                        kwargs[k] = v
-                elif k == "prev_distinct_maple_label":
-                    if isinstance(v, str):
-                        kwargs[k] = v
-                elif k in int_fields:
-                    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-                        kwargs[k] = v
-            return cls(**kwargs)
+            return cls.from_dict(raw)
         except (OSError, ValueError, TypeError):
             return cls()
 
     def save(self, path: Path | None = None) -> Path:
         st_path = path or default_state_path()
         atomic_write_text(st_path, json.dumps(asdict(self), indent=2) + "\n")
+        return st_path
+
+
+@dataclass
+class MultiMonitorState:
+    coins: dict[str, MonitorState] = field(default_factory=dict)
+
+    def get(self, coin_key: str) -> MonitorState:
+        if coin_key not in self.coins:
+            self.coins[coin_key] = MonitorState()
+        return self.coins[coin_key]
+
+    @classmethod
+    def load(
+        cls,
+        path: Path | None = None,
+        legacy_maple_path: Path | None = None,
+    ) -> "MultiMonitorState":
+        st_path = path or default_multi_state_path()
+        if st_path.exists():
+            try:
+                raw = json.loads(st_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("coins"), dict):
+                    coins = {
+                        str(k): MonitorState.from_dict(v)
+                        for k, v in raw["coins"].items()
+                        if isinstance(v, dict)
+                    }
+                    return cls(coins=coins)
+            except (OSError, ValueError, TypeError):
+                pass
+        legacy = MonitorState.load(legacy_maple_path or default_state_path())
+        return cls(coins={"maple": legacy})
+
+    def save(self, path: Path | None = None) -> Path:
+        st_path = path or default_multi_state_path()
+        payload = {"coins": {k: asdict(v) for k, v in self.coins.items()}}
+        atomic_write_text(st_path, json.dumps(payload, indent=2) + "\n")
         return st_path
 
 
@@ -644,6 +691,9 @@ def evaluate_transition(
     if snapshot.maple_price is not None:
         state.last_maple_price = snapshot.maple_price
 
+    coin_label = snapshot.product_name or snapshot.short_name
+    action_label = f"Open Costco {snapshot.sku}" if snapshot.sku else "Open Costco"
+
     if snapshot.in_stock:
         win_key = _window_key(snapshot)
         restock_triggered = False
@@ -660,15 +710,17 @@ def evaluate_transition(
             state.last_alerted_window_key = win_key
             price_tag = f" (${snapshot.maple_price:,.2f})" if snapshot.maple_price else ""
             prefix = "⚡ DRIP RESTOCK" if drip_was_active else "🟢 IN STOCK"
-            title = f"{prefix}: 2027 1 oz Gold Maple Leaf{price_tag}"
+            title = f"{prefix}: {coin_label}{price_tag}"
             body = format_spread_summary(snapshot, config)
             events.append(
                 AlertEvent(
                     kind="restock",
                     title=title,
                     body=body,
-                    url=config.product_url,
+                    url=snapshot.product_url or config.product_url,
                     is_drip=drip_was_active,
+                    coin_key=snapshot.coin_key,
+                    action_label=action_label,
                     meta={"window_key": win_key},
                 )
             )
@@ -680,7 +732,7 @@ def evaluate_transition(
                 else ""
             )
             title = (
-                f"📉 PRICE DROPPED -${drop_usd:,.2f}: 2027 Gold Maple "
+                f"📉 PRICE DROPPED -${drop_usd:,.2f}: {snapshot.short_name} "
                 f"(${snapshot.maple_price:,.2f}){closer_tag}"
             )
             body = format_spread_summary(snapshot, config)
@@ -689,7 +741,9 @@ def evaluate_transition(
                     kind="price_drop",
                     title=title,
                     body=body,
-                    url=config.product_url,
+                    url=snapshot.product_url or config.product_url,
+                    coin_key=snapshot.coin_key,
+                    action_label=action_label,
                     meta={"prev_price": prev_live_maple, "new_price": snapshot.maple_price},
                 )
             )
@@ -699,14 +753,16 @@ def evaluate_transition(
             and state.was_net_below_spot is False
             and snapshot.spread.net_status == "BELOW SPOT"
         ):
-            title = f"📉 BELOW SPOT (Net): 2027 Gold Maple (${snapshot.spread.net_price:,.2f})"
+            title = f"📉 BELOW SPOT (Net): {snapshot.short_name} (${snapshot.spread.net_price:,.2f})"
             body = format_spread_summary(snapshot, config)
             events.append(
                 AlertEvent(
                     kind="below_spot",
                     title=title,
                     body=body,
-                    url=config.product_url,
+                    url=snapshot.product_url or config.product_url,
+                    coin_key=snapshot.coin_key,
+                    action_label=action_label,
                 )
             )
 
@@ -722,3 +778,47 @@ def evaluate_transition(
     state.was_in_stock = snapshot.in_stock
     compute_diagnostics(snapshot, state, config)
     return events
+
+
+def recommended_multi_interval(
+    now_utc: datetime,
+    mstate: MultiMonitorState,
+    config: PulseConfig,
+) -> tuple[int, str]:
+    """Enter 30s DRIP WATCH whenever ANY tracked coin is inside its post-sellout window."""
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_epoch = now_utc.timestamp()
+
+    best_rem = 0
+    for st in mstate.coins.values():
+        active, rem = is_in_drip_watch(now_epoch, st, config)
+        if active and rem > best_rem:
+            best_rem = rem
+
+    if best_rem > 0:
+        mins_left = max(1, math.ceil(best_rem / 60))
+        return max(15, int(config.drip_interval_sec)), f"DRIP WATCH ({mins_left}m left)"
+
+    now_et = now_utc.astimezone(ET_ZONE)
+    if 11 <= now_et.hour < 14:
+        return max(15, int(config.peak_interval_sec)), "PEAK 11A–2P ET"
+
+    return max(15, int(config.interval_sec)), "STANDARD"
+
+
+def evaluate_multi_transition(
+    multi: MultiScanSnapshot,
+    mstate: MultiMonitorState,
+    config: PulseConfig,
+    cache_dir: Path | None = None,
+) -> list[AlertEvent]:
+    all_events: list[AlertEvent] = []
+    for key, snap in multi.coins.items():
+        h_path = (
+            (cache_dir / ("daily_history.json" if key == "maple" else f"daily_history_{key}.json"))
+            if cache_dir is not None
+            else None
+        )
+        all_events.extend(evaluate_transition(snap, mstate.get(key), config, history_cache_path=h_path))
+    return all_events

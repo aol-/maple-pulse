@@ -127,7 +127,7 @@ class Notifier:
                 self._open_url(event.url)
 
             try:
-                n.add_action("open-costco", "Open Costco 4201073060", _cb, None)
+                n.add_action("open-costco", event.action_label or "Open Costco", _cb, None)
             except Exception:
                 pass
 

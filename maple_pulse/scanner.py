@@ -14,7 +14,7 @@ import json
 import math
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -22,11 +22,14 @@ from zoneinfo import ZoneInfo
 from .models import (
     BRA_STATUS_URL,
     CGI_ITEM_URL_TEMPLATE,
+    COIN_TARGETS,
     DEFAULT_ITEM_ID,
     DEFAULT_SKU,
     DEFAULT_TARGET_YEAR,
     PAXG_SPOT_URL,
+    CoinTarget,
     DailyPricePoint,
+    MultiScanSnapshot,
     PulseConfig,
     ScanSnapshot,
     SourceReading,
@@ -102,29 +105,53 @@ def _to_float(value: Any) -> float | None:
     return None
 
 
+def _matches_coin_text(name: str, metal: str, target: CoinTarget) -> bool:
+    name_l = name.lower()
+    if metal and metal.lower() != "gold":
+        return False
+    for excl in target.exclude_words:
+        if re.search(rf"\b{re.escape(excl)}\b", name_l):
+            return False
+    if not any(phrase in name_l for phrase in target.match_phrases):
+        return False
+    if target.target_year and target.target_year not in name:
+        return False
+    return True
+
+
 def _is_target_bra_item(
     item: dict[str, Any],
-    sku: str,
-    item_id: str,
-    target_year: str,
+    sku: str = DEFAULT_SKU,
+    item_id: str = DEFAULT_ITEM_ID,
+    target_year: str = DEFAULT_TARGET_YEAR,
+    target: CoinTarget | None = None,
 ) -> bool:
+    eff = target or CoinTarget(
+        key="custom",
+        short_name="Custom Coin",
+        product_name="Custom Coin",
+        sku=sku,
+        item_id=item_id,
+        target_year=target_year,
+        product_url="",
+        search_query=sku,
+        match_phrases=("maple leaf",),
+    )
+
     name = str(item.get("name", ""))
     name_l = name.lower()
     url = str(item.get("url", ""))
     metal = str(item.get("metal", "")).lower()
 
-    if "silver" in name_l or metal == "silver":
+    if metal == "silver" or any(re.search(rf"\b{re.escape(w)}\b", name_l) for w in eff.exclude_words):
         return False
 
-    if sku and re.search(rf"(?<!\d){re.escape(sku)}(?!\d)", url):
+    if eff.sku and re.search(rf"(?<!\d){re.escape(eff.sku)}(?!\d)", url):
         return True
-    if item_id and re.search(rf"(?<!\d){re.escape(item_id)}(?!\d)", url):
+    if eff.item_id and re.search(rf"(?<!\d){re.escape(eff.item_id)}(?!\d)", url):
         return True
 
-    if metal == "gold" and "maple leaf" in name_l:
-        if not target_year or target_year in name:
-            return True
-    return False
+    return _matches_coin_text(name, metal or "gold", eff)
 
 
 def parse_bra_payload(
@@ -132,10 +159,23 @@ def parse_bra_payload(
     sku: str = DEFAULT_SKU,
     item_id: str = DEFAULT_ITEM_ID,
     target_year: str = DEFAULT_TARGET_YEAR,
+    target: CoinTarget | None = None,
 ) -> SourceReading:
-    """Parse https://bullionrestockalerts.com/status.json into a SourceReading."""
+    """Parse https://bullionrestockalerts.com/status.json for a specific CoinTarget."""
     if not isinstance(data, dict):
         return SourceReading(source="BRA", ok=False, error="Invalid JSON payload")
+
+    eff = target or CoinTarget(
+        key="maple",
+        short_name="2027 RCM Gold Maple",
+        product_name="1 oz Gold Coin 2027 Royal Canadian Mint Maple Leaf",
+        sku=sku,
+        item_id=item_id,
+        target_year=target_year,
+        product_url="",
+        search_query=sku,
+        match_phrases=("maple leaf",),
+    )
 
     spot_obj = data.get("spot") if isinstance(data.get("spot"), dict) else {}
     spot_gold = _to_float(spot_obj.get("gold"))
@@ -146,7 +186,7 @@ def parse_bra_payload(
     matches: list[dict[str, Any]] = []
     if isinstance(in_stock_list, list):
         for entry in in_stock_list:
-            if isinstance(entry, dict) and _is_target_bra_item(entry, sku, item_id, target_year):
+            if isinstance(entry, dict) and _is_target_bra_item(entry, target=eff):
                 matches.append(entry)
 
     in_stock = len(matches) > 0
@@ -154,14 +194,14 @@ def parse_bra_payload(
     valid_since = [s for s in since_vals if s is not None]
     since_epoch = min(valid_since) if valid_since else None
 
+    matched_url = str(matches[0].get("url", "")).strip() if matches else ""
+    matched_name = str(matches[0].get("name", "")).strip() if matches else ""
+
     last_summary = ""
     last_by_name = data.get("last_by_name")
     if isinstance(last_by_name, dict):
         for key, info in last_by_name.items():
-            kl = str(key).lower()
-            if "silver" in kl:
-                continue
-            if "gold" in kl and "maple leaf" in kl and (not target_year or target_year in str(key)):
+            if _matches_coin_text(str(key), "gold", eff):
                 if isinstance(info, dict):
                     when = str(info.get("when", "")).strip()
                     lasted = str(info.get("lasted", "")).strip()
@@ -183,6 +223,8 @@ def parse_bra_payload(
         in_stock_since_epoch=since_epoch,
         status_text=status_text,
         last_drop_summary=last_summary,
+        matched_url=matched_url,
+        matched_name=matched_name,
     )
 
 
@@ -539,25 +581,44 @@ def parse_cgi_html(html: str, item_id: str = DEFAULT_ITEM_ID) -> SourceReading:
     )
 
 
-def fetch_bra_status(config: PulseConfig, url: str = BRA_STATUS_URL) -> SourceReading:
+def fetch_bra_raw(
+    timeout: float = 8.0,
+    url: str = BRA_STATUS_URL,
+) -> tuple[dict[str, Any] | None, str | None]:
     try:
-        text = _http_get_text(url, timeout=config.http_timeout_sec)
+        text = _http_get_text(url, timeout=timeout)
         data = json.loads(text)
-        return parse_bra_payload(
-            data,
-            sku=config.sku,
-            item_id=config.item_id,
-            target_year=config.target_year,
-        )
+        if not isinstance(data, dict):
+            return None, "Invalid JSON payload"
+        return data, None
     except Exception as exc:
-        return SourceReading(source="BRA", ok=False, error=str(exc))
+        return None, str(exc)
 
 
-def fetch_cgi_item(config: PulseConfig) -> SourceReading:
-    url = CGI_ITEM_URL_TEMPLATE.format(item_id=config.item_id)
+def fetch_bra_status(
+    config: PulseConfig,
+    url: str = BRA_STATUS_URL,
+    target: CoinTarget | None = None,
+) -> SourceReading:
+    data, err = fetch_bra_raw(timeout=config.http_timeout_sec, url=url)
+    if err or data is None:
+        return SourceReading(source="BRA", ok=False, error=err or "Empty response")
+    if target is not None:
+        return parse_bra_payload(data, target=target)
+    return parse_bra_payload(
+        data,
+        sku=config.sku,
+        item_id=config.item_id,
+        target_year=config.target_year,
+    )
+
+
+def fetch_cgi_item(config: PulseConfig, item_id: str | None = None) -> SourceReading:
+    eff_id = item_id or config.item_id
+    url = CGI_ITEM_URL_TEMPLATE.format(item_id=eff_id)
     try:
         text = _http_get_text(url, timeout=config.http_timeout_sec)
-        return parse_cgi_html(text, item_id=config.item_id)
+        return parse_cgi_html(text, item_id=eff_id)
     except Exception as exc:
         return SourceReading(source="CGI", ok=False, error=str(exc))
 
@@ -580,9 +641,22 @@ def merge_readings(
     config: PulseConfig,
     fallback_spot_fn: Callable[[], tuple[float | None, str]] | None = None,
     now_epoch: float | None = None,
+    target: CoinTarget | None = None,
 ) -> ScanSnapshot:
     """Merge CGI (30s scan) and BRA (JSON feed) into a single ScanSnapshot."""
     ts = now_epoch if now_epoch is not None else time.time()
+    eff_target = target or COIN_TARGETS["maple"]
+
+    coin_key = eff_target.key
+    short_name = eff_target.short_name
+    product_name = eff_target.product_name
+    sku = eff_target.sku if target is not None else config.sku
+    item_id = eff_target.item_id if target is not None else config.item_id
+    product_url = eff_target.product_url if target is not None else config.product_url
+    search_url = eff_target.search_url if target is not None else config.search_url
+
+    if bra.ok and bra.in_stock and bra.matched_url:
+        product_url = bra.matched_url
 
     if not cgi.ok and not bra.ok:
         err = f"CGI failed ({cgi.error}); BRA failed ({bra.error})"
@@ -601,6 +675,13 @@ def merge_readings(
             cgi=cgi,
             bra=bra,
             error=err,
+            coin_key=coin_key,
+            short_name=short_name,
+            product_name=product_name,
+            sku=sku,
+            item_id=item_id,
+            product_url=product_url,
+            search_url=search_url,
         )
 
     # Resolve in_stock with newer-timestamp preference when sources disagree
@@ -703,27 +784,97 @@ def merge_readings(
         bra=bra,
         daily_history_14d=daily_history,
         error=None,
+        coin_key=coin_key,
+        short_name=short_name,
+        product_name=product_name,
+        sku=sku,
+        item_id=item_id,
+        product_url=product_url,
+        search_url=search_url,
     )
 
 
 def scan_once(
     config: PulseConfig,
     executor: ThreadPoolExecutor | None = None,
+    target: CoinTarget | None = None,
 ) -> ScanSnapshot:
-    """Concurrently poll both public trackers and merge into a ScanSnapshot.
-
-    Pass a persistent ThreadPoolExecutor from long-running loops to avoid per-tick thread churn.
-    """
+    """Concurrently poll both public trackers for a single coin."""
+    eff_id = target.item_id if target is not None else config.item_id
     if executor is not None:
-        fut_bra = executor.submit(fetch_bra_status, config)
-        fut_cgi = executor.submit(fetch_cgi_item, config)
+        fut_bra = executor.submit(fetch_bra_status, config, BRA_STATUS_URL, target)
+        fut_cgi = executor.submit(fetch_cgi_item, config, eff_id)
         bra = fut_bra.result()
         cgi = fut_cgi.result()
-        return merge_readings(cgi=cgi, bra=bra, config=config)
+        return merge_readings(cgi=cgi, bra=bra, config=config, target=target)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_bra = pool.submit(fetch_bra_status, config)
-        fut_cgi = pool.submit(fetch_cgi_item, config)
+        fut_bra = pool.submit(fetch_bra_status, config, BRA_STATUS_URL, target)
+        fut_cgi = pool.submit(fetch_cgi_item, config, eff_id)
         bra = fut_bra.result()
         cgi = fut_cgi.result()
-    return merge_readings(cgi=cgi, bra=bra, config=config)
+    return merge_readings(cgi=cgi, bra=bra, config=config, target=target)
+
+
+def scan_all(
+    config: PulseConfig,
+    keys: Sequence[str] = ("maple", "buffalo"),
+    executor: ThreadPoolExecutor | None = None,
+) -> MultiScanSnapshot:
+    """Concurrently fetch BRA once + CGI HTML for every requested CoinTarget."""
+    ts = time.time()
+    selected = [COIN_TARGETS[k] for k in keys if k in COIN_TARGETS]
+    if not selected:
+        selected = [COIN_TARGETS["maple"], COIN_TARGETS["buffalo"]]
+
+    if executor is not None:
+        fut_bra_raw = executor.submit(fetch_bra_raw, config.http_timeout_sec, BRA_STATUS_URL)
+        fut_cgis = {t.key: executor.submit(fetch_cgi_item, config, t.item_id) for t in selected}
+        bra_raw, bra_err = fut_bra_raw.result()
+        cgis = {k: fut.result() for k, fut in fut_cgis.items()}
+    else:
+        with ThreadPoolExecutor(max_workers=len(selected) + 1) as pool:
+            fut_bra_raw = pool.submit(fetch_bra_raw, config.http_timeout_sec, BRA_STATUS_URL)
+            fut_cgis = {t.key: pool.submit(fetch_cgi_item, config, t.item_id) for t in selected}
+            bra_raw, bra_err = fut_bra_raw.result()
+            cgis = {k: fut.result() for k, fut in fut_cgis.items()}
+
+    cached_fb: list[tuple[float | None, str]] = []
+
+    def _shared_fallback_spot() -> tuple[float | None, str]:
+        if not cached_fb:
+            cached_fb.append(fetch_coinbase_paxg_spot(timeout=config.http_timeout_sec))
+        return cached_fb[0]
+
+    coins: dict[str, ScanSnapshot] = {}
+    shared_spot: float | None = None
+    shared_chg: float | None = None
+    shared_src = ""
+
+    for tgt in selected:
+        bra_rd = (
+            parse_bra_payload(bra_raw, target=tgt)
+            if (bra_raw is not None and not bra_err)
+            else SourceReading(source="BRA", ok=False, error=bra_err or "Empty response")
+        )
+        snap = merge_readings(
+            cgi=cgis[tgt.key],
+            bra=bra_rd,
+            config=config,
+            fallback_spot_fn=_shared_fallback_spot,
+            now_epoch=ts,
+            target=tgt,
+        )
+        coins[tgt.key] = snap
+        if shared_spot is None and snap.spot_price is not None:
+            shared_spot = snap.spot_price
+            shared_chg = snap.spot_change_pct
+            shared_src = snap.spot_source
+
+    return MultiScanSnapshot(
+        timestamp_epoch=ts,
+        spot_price=shared_spot,
+        spot_change_pct=shared_chg,
+        spot_source=shared_src,
+        coins=coins,
+    )

@@ -21,8 +21,14 @@ from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
 from .chart import draw_14d_price_chart
-from .models import PulseConfig, ScanSnapshot, atomic_write_text, default_config_path
-from .monitor import ET_ZONE, MonitorState, is_in_drip_watch
+from .models import (
+    MultiScanSnapshot,
+    PulseConfig,
+    ScanSnapshot,
+    atomic_write_text,
+    default_config_path,
+)
+from .monitor import ET_ZONE, MonitorState, MultiMonitorState, is_in_drip_watch
 
 MANAGED_URI_MARKER = "maple-pulse/wallpaper-"
 GNOME_BG_SCHEMA = "org.gnome.desktop.background"
@@ -794,15 +800,463 @@ def _write_surface_png_atomic(surface, out_path: Path) -> None:
         raise
 
 
-def update_desktop_background(
+def _verdict_colors(status: str):
+    if status == "BELOW SPOT":
+        return (0.02, 0.31, 0.23, 0.96), (0.06, 0.73, 0.51, 1.0), (0.43, 0.91, 0.72, 1.0)
+    if status == "ABOVE SPOT":
+        return (0.28, 0.15, 0.03, 0.96), (0.96, 0.62, 0.04, 1.0), (0.99, 0.83, 0.30, 1.0)
+    return (0.14, 0.18, 0.22, 0.95), (0.45, 0.50, 0.55, 1.0), (0.90, 0.92, 0.94, 1.0)
+
+
+def _render_coin_column(
+    cr,
+    col_x: float,
+    col_y: float,
+    col_w: float,
+    col_h: float,
     snap: ScanSnapshot,
     state: MonitorState,
+    config: PulseConfig,
+    now_ts: float,
+    u: float,
+) -> None:
+    """Render one coin column (Maple or Buffalo) inside the dual-coin 4K desktop HUD."""
+    import cairo
+
+    drip_active, drip_rem = is_in_drip_watch(now_ts, state, config)
+
+    if snap.error:
+        border_col = (0.94, 0.27, 0.27, 0.88)
+        bg_top = (0.11, 0.05, 0.06, 0.84)
+        bg_bot = (0.06, 0.04, 0.05, 0.88)
+    elif snap.in_stock:
+        border_col = (0.06, 0.73, 0.51, 0.92)
+        bg_top = (0.04, 0.12, 0.09, 0.82)
+        bg_bot = (0.03, 0.07, 0.05, 0.88)
+    elif drip_active:
+        border_col = (0.96, 0.62, 0.04, 0.92)
+        bg_top = (0.12, 0.08, 0.03, 0.84)
+        bg_bot = (0.06, 0.05, 0.03, 0.88)
+    else:
+        border_col = (0.20, 0.34, 0.26, 0.82)
+        bg_top = (0.06, 0.09, 0.08, 0.80)
+        bg_bot = (0.04, 0.06, 0.05, 0.86)
+
+    sub_grad = cairo.LinearGradient(col_x, col_y, col_x, col_y + col_h)
+    sub_grad.add_color_stop_rgba(0.0, *bg_top)
+    sub_grad.add_color_stop_rgba(1.0, *bg_bot)
+    _rounded_rect(cr, col_x, col_y, col_w, col_h, 11.0 * u)
+    cr.set_source(sub_grad)
+    cr.fill_preserve()
+    cr.set_source_rgba(*border_col)
+    cr.set_line_width(1.3 * u)
+    cr.stroke()
+
+    pad = 12.0 * u
+    ix = col_x + pad
+    ir = col_x + col_w - pad
+    iw = col_w - 2.0 * pad
+
+    # 1. Coin Title & Stock Pill
+    y = col_y + 10.0 * u
+    header_title = snap.short_name.upper()
+    _draw_text(cr, header_title, ix, y, 11.5 * u, (0.96, 0.82, 0.38, 1.0), weight="Bold")
+    _draw_text(cr, f"SKU #{snap.sku} · Item {snap.item_id}", ix, y + 15.0 * u, 9.0 * u, (0.55, 0.69, 0.61, 0.94))
+
+    if snap.error:
+        pill_txt = "⚠ ERROR"
+        p_bg, p_bd, p_fg = (0.55, 0.12, 0.12, 0.95), (0.94, 0.27, 0.27, 1.0), (1.0, 0.92, 0.92, 1.0)
+        sub_line = snap.error[:46]
+    elif snap.in_stock:
+        pill_txt = "● IN STOCK"
+        p_bg, p_bd, p_fg = (0.02, 0.59, 0.41, 0.96), (0.20, 0.83, 0.60, 1.0), (1.0, 1.0, 1.0, 1.0)
+        if snap.in_stock_since_epoch:
+            dur = _format_duration(now_ts - snap.in_stock_since_epoch)
+            sub_line = f"Open {dur} · since {_format_et(snap.in_stock_since_epoch)}"
+        else:
+            sub_line = "Live stock detected on Costco.com"
+    elif drip_active:
+        mins_left = max(1, math.ceil(drip_rem / 60))
+        pill_txt = f"⚡ DRIP ({mins_left}m)"
+        p_bg, p_bd, p_fg = (0.85, 0.47, 0.02, 0.96), (0.99, 0.75, 0.14, 1.0), (0.06, 0.07, 0.08, 1.0)
+        sub_line = "Sold out · 30s cart-timeout watch"
+    else:
+        pill_txt = "○ OUT OF STOCK"
+        p_bg, p_bd, p_fg = (0.20, 0.25, 0.30, 0.92), (0.38, 0.44, 0.50, 0.9), (0.86, 0.90, 0.92, 1.0)
+        sub_line = (
+            snap.last_drop_summary[:48]
+            if snap.last_drop_summary
+            else "Monitoring Costco.com restocks"
+        )
+
+    _draw_pill(
+        cr,
+        pill_txt,
+        right_x=ir,
+        y=y + 0.5 * u,
+        px_size=9.2 * u,
+        bg_rgba=p_bg,
+        border_rgba=p_bd,
+        fg_rgba=p_fg,
+        pad_x=7.5 * u,
+        pad_y=3.0 * u,
+        radius=999.0,
+        border_w=1.0 * u,
+    )
+    _draw_text(cr, sub_line, ix, y + 29.0 * u, 9.0 * u, (0.64, 0.78, 0.70, 0.92))
+
+    # 2. Price Strip
+    p_box_y = col_y + 53.0 * u
+    p_box_h = 46.0 * u
+    _rounded_rect(cr, ix, p_box_y, iw, p_box_h, 8.0 * u)
+    cr.set_source_rgba(0.08, 0.12, 0.10, 0.90)
+    cr.fill_preserve()
+    cr.set_source_rgba(0.14, 0.24, 0.19, 0.92)
+    cr.set_line_width(1.0 * u)
+    cr.stroke()
+
+    m_hdr = "COSTCO PRICE (LIVE)" if snap.price_is_live else "LAST LISTED PRICE"
+    _draw_text(cr, m_hdr, ix + 9.0 * u, p_box_y + 6.0 * u, 8.2 * u, (0.52, 0.67, 0.59, 0.95), weight="Bold")
+    price_txt = f"${snap.maple_price:,.2f}" if snap.maple_price is not None else "—"
+    _draw_text(cr, price_txt, ix + 9.0 * u, p_box_y + 17.5 * u, 19.0 * u, (0.98, 0.75, 0.14, 1.0), weight="Bold", family="Monospace")
+
+    if snap.spread is not None:
+        _draw_text(
+            cr,
+            f"NET ({config.rewards_pct:g}% BACK)",
+            ir - 9.0 * u,
+            p_box_y + 6.0 * u,
+            8.2 * u,
+            (0.52, 0.67, 0.59, 0.95),
+            weight="Bold",
+            align_right=True,
+        )
+        _draw_text(
+            cr,
+            f"${snap.spread.net_price:,.2f}",
+            ir - 9.0 * u,
+            p_box_y + 19.0 * u,
+            16.5 * u,
+            (0.43, 0.91, 0.72, 1.0) if snap.spread.net_status == "BELOW SPOT" else (0.95, 0.98, 0.96, 1.0),
+            weight="Bold",
+            family="Monospace",
+            align_right=True,
+        )
+
+    # 3. Compact 4 Verdict Rows
+    r_y = col_y + 107.0 * u
+    row_step = 23.5 * u
+    lbl_px = 9.2 * u
+    pill_px = 8.9 * u
+
+    _draw_text(cr, "Sticker vs Spot", ix, r_y + 3.0 * u, lbl_px, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+    _draw_text(cr, f"Net ({config.rewards_pct:g}%) vs Spot", ix, r_y + row_step + 3.0 * u, lbl_px, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+
+    if snap.spread is not None:
+        sp = snap.spread
+        sa = "▲" if sp.sticker_delta > 0.005 else ("▼" if sp.sticker_delta < -0.005 else "●")
+        ss = "+" if sp.sticker_delta >= 0 else "-"
+        _draw_pill(
+            cr, f"{sa} {sp.sticker_status.replace(' SPOT','')} {ss}${abs(sp.sticker_delta):,.0f} ({ss}{abs(sp.sticker_pct):.2f}%)",
+            ir, r_y, pill_px, *_verdict_colors(sp.sticker_status),
+            pad_x=6.5 * u, pad_y=2.5 * u, radius=5.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+        na = "▲" if sp.net_delta > 0.005 else ("▼" if sp.net_delta < -0.005 else "●")
+        ns = "+" if sp.net_delta >= 0 else "-"
+        _draw_pill(
+            cr, f"{na} {sp.net_status.replace(' SPOT','')} {ns}${abs(sp.net_delta):,.0f} ({ns}{abs(sp.net_pct):.2f}%)",
+            ir, r_y + row_step, pill_px, *_verdict_colors(sp.net_status),
+            pad_x=6.5 * u, pad_y=2.5 * u, radius=5.0 * u, border_w=1.0 * u, family="Monospace",
+        )
+
+    tr = snap.trend
+    r3_y = r_y + 2 * row_step + 2.0 * u
+    r4_y = r3_y + row_step
+    p_lbl = f"vs Prev (${tr.prev_maple_price:,.0f})" if (tr and tr.prev_maple_price) else "Price vs Prev"
+    _draw_text(cr, p_lbl, ix, r3_y + 3.0 * u, lbl_px, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+    _draw_text(cr, "Spot Gap Δ", ix, r4_y + 3.0 * u, lbl_px, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+
+    if tr is not None and tr.price_delta is not None and tr.price_pct is not None:
+        if tr.price_direction == "DECREASED":
+            pc, pt = _verdict_colors("BELOW SPOT"), f"▼ DOWN -${abs(tr.price_delta):,.0f} (-{abs(tr.price_pct):.2f}%)"
+        elif tr.price_direction == "INCREASED":
+            pc, pt = _verdict_colors("ABOVE SPOT"), f"▲ UP +${abs(tr.price_delta):,.0f} (+{abs(tr.price_pct):.2f}%)"
+        else:
+            pc, pt = _verdict_colors("AT SPOT"), "● STEADY $0 (0.00%)"
+    else:
+        pc, pt = _verdict_colors("AT SPOT"), "● BASELINE"
+    _draw_pill(
+        cr, pt, ir, r3_y, pill_px, *pc,
+        pad_x=6.5 * u, pad_y=2.5 * u, radius=5.0 * u, border_w=1.0 * u, family="Monospace",
+    )
+
+    if tr is not None and tr.gap_delta_usd is not None and tr.gap_delta_pct_pts is not None:
+        gs = "+" if tr.gap_delta_usd >= 0 else "-"
+        gps = "+" if tr.gap_delta_pct_pts >= 0 else "-"
+        if tr.spot_convergence in ("CLOSER TO SPOT", "DEEPER BELOW SPOT"):
+            gl = "CLOSER" if tr.spot_convergence == "CLOSER TO SPOT" else "DEEPER"
+            gc, gt = _verdict_colors("BELOW SPOT"), f"▼ {gl} {gs}${abs(tr.gap_delta_usd):,.0f} ({gps}{abs(tr.gap_delta_pct_pts):.2f}%)"
+        elif tr.spot_convergence == "FURTHER FROM SPOT":
+            gc, gt = _verdict_colors("ABOVE SPOT"), f"▲ FURTHER {gs}${abs(tr.gap_delta_usd):,.0f} ({gps}{abs(tr.gap_delta_pct_pts):.2f}%)"
+        else:
+            gc, gt = _verdict_colors("AT SPOT"), "● STEADY $0 (0.00%)"
+    else:
+        gc, gt = _verdict_colors("AT SPOT"), "● AWAITING NEXT"
+    _draw_pill(
+        cr, gt, ir, r4_y, pill_px, *gc,
+        pad_x=6.5 * u, pad_y=2.5 * u, radius=5.0 * u, border_w=1.0 * u, family="Monospace",
+    )
+
+    # 4. Compact Center-Zero Spot Spread Gauge
+    g_lbl_y = col_y + 207.0 * u
+    bar_y = col_y + 220.0 * u
+    bar_h = 8.0 * u
+    mid_x = ix + iw / 2.0
+
+    _draw_text(cr, "BELOW (-5%)", ix, g_lbl_y, 7.9 * u, (0.43, 0.90, 0.72, 0.90), weight="Bold")
+    _draw_text(cr, "SPOT", mid_x - 10.5 * u, g_lbl_y, 7.9 * u, (0.90, 0.95, 0.92, 0.85), weight="Bold")
+    _draw_text(cr, "ABOVE (+5%)", ir, g_lbl_y, 7.9 * u, (0.98, 0.80, 0.35, 0.90), weight="Bold", align_right=True)
+
+    cr.set_source_rgba(0.05, 0.27, 0.19, 0.90)
+    cr.rectangle(ix, bar_y, iw / 2.0, bar_h)
+    cr.fill()
+    cr.set_source_rgba(0.32, 0.18, 0.05, 0.90)
+    cr.rectangle(mid_x, bar_y, iw / 2.0, bar_h)
+    cr.fill()
+    cr.set_source_rgba(0.22, 0.35, 0.28, 0.95)
+    cr.set_line_width(1.0 * u)
+    cr.rectangle(ix, bar_y, iw, bar_h)
+    cr.stroke()
+
+    cr.set_source_rgba(0.95, 0.98, 0.96, 0.95)
+    cr.set_line_width(1.4 * u)
+    cr.move_to(mid_x, bar_y - 3.0 * u)
+    cr.line_to(mid_x, bar_y + bar_h + 3.0 * u)
+    cr.stroke()
+
+    if snap.spread is not None:
+        span = 5.0
+
+        def _px(pct: float) -> float:
+            clamped = max(-span, min(span, pct))
+            return ix + ((clamped + span) / (2.0 * span)) * iw
+
+        sx = _px(snap.spread.sticker_pct)
+        show_net = config.rewards_pct > 0 or config.tax_pct > 0
+        nx = _px(snap.spread.net_pct) if show_net else None
+
+        if tr is not None and tr.prev_sticker_pct is not None and abs(tr.prev_sticker_pct - snap.spread.sticker_pct) >= 0.01:
+            px_prev = _px(tr.prev_sticker_pct)
+            cr.set_source_rgba(0.85, 0.90, 0.87, 0.40)
+            cr.set_line_width(1.2 * u)
+            cr.move_to(px_prev, bar_y + bar_h / 2.0)
+            cr.line_to(sx, bar_y + bar_h / 2.0)
+            cr.stroke()
+            cr.arc(px_prev, bar_y + bar_h / 2.0, 3.6 * u, 0.0, 2.0 * math.pi)
+            cr.set_source_rgba(0.92, 0.95, 0.93, 0.55)
+            cr.set_line_width(1.2 * u)
+            cr.stroke()
+
+        if nx is not None:
+            cr.set_source_rgba(0.45, 0.85, 0.70, 0.65)
+            cr.set_line_width(2.6 * u)
+            cr.move_to(nx, bar_y + bar_h / 2.0)
+            cr.line_to(sx, bar_y + bar_h / 2.0)
+            cr.stroke()
+
+        cr.set_source_rgba(
+            *((0.98, 0.75, 0.14, 1.0) if snap.spread.sticker_pct > 0.005 else (0.06, 0.73, 0.51, 1.0))
+        )
+        cr.arc(sx, bar_y + bar_h / 2.0, 4.6 * u, 0.0, 2.0 * math.pi)
+        cr.fill()
+
+        if nx is not None:
+            cr.set_source_rgba(
+                *((0.20, 0.90, 0.62, 1.0) if snap.spread.net_pct <= 0.005 else (0.96, 0.62, 0.05, 1.0))
+            )
+            cr.arc(nx, bar_y + bar_h / 2.0, 4.6 * u, 0.0, 2.0 * math.pi)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.03, 0.07, 0.05, 1.0)
+            cr.set_line_width(1.1 * u)
+            cr.stroke()
+
+    # 5. Per-Coin 14-Day Daily Price Graph
+    chart_title = "14D MAPLE DAILY" if snap.coin_key == "maple" else "14D BUFFALO DAILY"
+    chart_y = col_y + 239.0 * u
+    chart_h = col_y + col_h - chart_y - 8.0 * u
+    draw_14d_price_chart(
+        cr,
+        ix,
+        chart_y,
+        iw,
+        max(105.0 * u, chart_h),
+        snap.daily_history_14d,
+        u=u,
+        title=chart_title,
+        compact=True,
+    )
+
+
+def render_multi_hud_on_surface(
+    surface,
+    multi: MultiScanSnapshot,
+    mstate: MultiMonitorState,
+    config: PulseConfig,
+    mode_label: str = "STANDARD",
+    now_epoch: float | None = None,
+) -> tuple[int, int, int, int]:
+    """Composite the side-by-side Maple & Buffalo bullion HUD onto a Cairo surface."""
+    import cairo
+
+    cr = cairo.Context(surface)
+    cr.set_antialias(cairo.ANTIALIAS_BEST)
+
+    sw, sh = surface.get_width(), surface.get_height()
+    scale_mul = max(0.6, min(2.0, float(config.bg_scale or 1.0)))
+    u = (sh / 1080.0) * scale_mul
+
+    card_w = 740.0 * u
+    card_h = 466.0 * u
+    margin_x = 28.0 * u
+    margin_top = 48.0 * u
+    margin_bottom = 32.0 * u
+
+    pos = (config.bg_position or "top-right").strip().lower()
+    if pos == "top-left":
+        cx, cy = margin_x, margin_top
+    elif pos == "bottom-left":
+        cx, cy = margin_x, sh - card_h - margin_bottom
+    elif pos == "bottom-right":
+        cx, cy = sw - card_w - margin_x, sh - card_h - margin_bottom
+    else:
+        cx, cy = sw - card_w - margin_x, margin_top
+
+    now_ts = now_epoch if now_epoch is not None else time.time()
+    any_in_stock = any(s.in_stock for s in multi.coins.values())
+    any_drip = any(is_in_drip_watch(now_ts, mstate.get(k), config)[0] for k in multi.coins)
+
+    for step, alpha in ((8.0, 0.14), (4.0, 0.20), (2.0, 0.24)):
+        _rounded_rect(
+            cr,
+            cx - step * u * 0.5,
+            cy + step * u * 0.6,
+            card_w + step * u,
+            card_h + step * u,
+            16.0 * u,
+        )
+        cr.set_source_rgba(0.0, 0.0, 0.0, alpha)
+        cr.fill()
+
+    if any_in_stock:
+        outer_bd = (0.06, 0.73, 0.51, 0.85)
+    elif any_drip:
+        outer_bd = (0.96, 0.62, 0.04, 0.88)
+    else:
+        outer_bd = (0.22, 0.36, 0.28, 0.85)
+
+    bg_grad = cairo.LinearGradient(cx, cy, cx, cy + card_h)
+    bg_grad.add_color_stop_rgba(0.0, 0.04, 0.07, 0.06, 0.90)
+    bg_grad.add_color_stop_rgba(1.0, 0.02, 0.04, 0.04, 0.93)
+    _rounded_rect(cr, cx, cy, card_w, card_h, 14.0 * u)
+    cr.set_source(bg_grad)
+    cr.fill_preserve()
+    cr.set_source_rgba(*outer_bd)
+    cr.set_line_width(1.6 * u)
+    cr.stroke()
+
+    pad = 14.0 * u
+    ix = cx + pad
+    ir = cx + card_w - pad
+    iw = card_w - 2.0 * pad
+
+    # Shared Header: Title + Live XAU/USD Gold Spot badge
+    _draw_text(cr, "MAPLE & BUFFALO PULSE", ix, cy + 12.0 * u, 13.5 * u, (0.96, 0.82, 0.38, 1.0), weight="Bold")
+    _draw_text(
+        cr,
+        "Costco 1 oz .9999 Sovereign Gold Tracker · RCM Maple Leaf & US American Buffalo",
+        ix,
+        cy + 29.0 * u,
+        9.6 * u,
+        (0.56, 0.70, 0.62, 0.95),
+    )
+
+    if multi.spot_price is not None:
+        chg_str = ""
+        if multi.spot_change_pct is not None:
+            arr = "▲" if multi.spot_change_pct >= 0 else "▼"
+            chg_str = f"  {arr}{abs(multi.spot_change_pct):.2f}%"
+        spot_pill = f"GOLD SPOT: ${multi.spot_price:,.2f}/oz{chg_str}"
+        s_bg = (0.08, 0.14, 0.11, 0.95)
+        s_bd = (0.20, 0.83, 0.60, 0.75) if (multi.spot_change_pct or 0) >= 0 else (0.97, 0.44, 0.44, 0.75)
+        s_fg = (0.95, 0.98, 0.96, 1.0)
+        _draw_pill(
+            cr, spot_pill, ir, cy + 14.0 * u, 10.2 * u, s_bg, s_bd, s_fg,
+            pad_x=10.0 * u, pad_y=4.5 * u, radius=7.0 * u, border_w=1.1 * u, family="Monospace",
+        )
+
+    # Two Equal Side-by-Side Coin Columns
+    col_gap = 12.0 * u
+    col_w = (iw - col_gap) / 2.0
+    col_y = cy + 52.0 * u
+    col_h = card_h - 52.0 * u - 30.0 * u
+    ordered = [multi.coins[k] for k in ("maple", "buffalo") if k in multi.coins]
+    if not ordered:
+        ordered = list(multi.coins.values())[:2]
+
+    for idx, snap in enumerate(ordered[:2]):
+        _render_coin_column(
+            cr,
+            col_x=ix + idx * (col_w + col_gap),
+            col_y=col_y,
+            col_w=col_w,
+            col_h=col_h,
+            snap=snap,
+            state=mstate.get(snap.coin_key),
+            config=config,
+            now_ts=now_ts,
+            u=u,
+        )
+
+    # Unified Footer Strip
+    fy = cy + card_h - 21.0 * u
+    parts = []
+    for snap in ordered[:2]:
+        cgi_s = "ERR" if not snap.cgi.ok else ("IN" if snap.cgi.in_stock else "OUT")
+        bra_s = "ERR" if not snap.bra.ok else ("IN" if snap.bra.in_stock else "OUT")
+        lbl = "Maple" if snap.coin_key == "maple" else "Buffalo"
+        parts.append(f"{lbl}[CGI:{cgi_s} BRA:{bra_s}]")
+    _draw_text(
+        cr,
+        " · ".join(parts) + f"  |  {mode_label}",
+        ix,
+        fy,
+        9.0 * u,
+        (0.50, 0.66, 0.57, 0.95),
+        family="Monospace",
+    )
+    _draw_text(
+        cr,
+        f"Updated {_format_et(multi.timestamp_epoch)}",
+        ir,
+        fy,
+        9.0 * u,
+        (0.50, 0.66, 0.57, 0.95),
+        family="Monospace",
+        align_right=True,
+    )
+
+    return (int(round(cx)), int(round(cy)), int(round(card_w)), int(round(card_h)))
+
+
+def update_desktop_background(
+    snap: ScanSnapshot | MultiScanSnapshot,
+    state: MonitorState | MultiMonitorState,
     config: PulseConfig,
     mode_label: str = "STANDARD",
     backup_path: Path | None = None,
     output_dir: Path | None = None,
 ) -> dict[str, Path]:
-    """Composite HUD onto the user's wallpaper(s) and update GNOME background."""
+    """Composite single- or dual-coin HUD onto the user's wallpaper(s) and update GNOME background."""
     settings = _gnome_bg_settings()
     fallback_color = settings.get_string("primary-color") or "#0b1014"
 
@@ -822,10 +1276,16 @@ def update_desktop_background(
     dark_src = orig.get("picture_uri_dark") or orig.get("picture_uri") or ""
     light_src = orig.get("picture_uri") or orig.get("picture_uri_dark") or ""
 
-    # Render dark wallpaper (explicitly finish() native Cairo buffer on exit)
+    def _draw_on(surf) -> None:
+        if isinstance(snap, MultiScanSnapshot) and isinstance(state, MultiMonitorState):
+            render_multi_hud_on_surface(surf, snap, state, config, mode_label=mode_label)
+        else:
+            assert isinstance(snap, ScanSnapshot) and isinstance(state, MonitorState)
+            render_hud_on_surface(surf, snap, state, config, mode_label=mode_label)
+
     dark_surf = _load_base_surface(dark_src, fallback_color=fallback_color)
     try:
-        render_hud_on_surface(dark_surf, snap, state, config, mode_label=mode_label)
+        _draw_on(dark_surf)
         _write_surface_png_atomic(dark_surf, dark_out)
     finally:
         try:
@@ -839,7 +1299,7 @@ def update_desktop_background(
     else:
         light_surf = _load_base_surface(light_src, fallback_color=fallback_color)
         try:
-            render_hud_on_surface(light_surf, snap, state, config, mode_label=mode_label)
+            _draw_on(light_surf)
             _write_surface_png_atomic(light_surf, light_out)
         finally:
             try:
@@ -850,7 +1310,6 @@ def update_desktop_background(
         light_target_uri = light_out.as_uri()
 
     dark_target_uri = dark_out.as_uri()
-
     if settings.get_string("picture-uri-dark") != dark_target_uri:
         settings.set_string("picture-uri-dark", dark_target_uri)
     if settings.get_string("picture-uri") != light_target_uri:

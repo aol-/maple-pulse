@@ -293,8 +293,10 @@ class CliStatusTests(unittest.TestCase):
         bra = parse_bra_payload(SAMPLE_BRA_INSTOCK)
         snap = merge_readings(cgi, bra, cfg, now_epoch=1798575300.0)
         buf = io.StringIO()
-        with patch("maple_pulse.cli.scan_once", return_value=snap), patch("sys.stdout", buf):
-            rc = cli_main(["status", "--json"])
+        with tempfile.TemporaryDirectory() as td:
+            iso_state = Path(td) / "state.json"
+            with patch("maple_pulse.cli.scan_once", return_value=snap), patch("sys.stdout", buf):
+                rc = cli_main(["status", "--coin", "maple", "--json", "--state", str(iso_state)])
         self.assertEqual(rc, 0)
         parsed = json.loads(buf.getvalue())
         self.assertTrue(parsed["in_stock"])
@@ -781,6 +783,151 @@ class LongUptimeResilienceAndDiagnosticsTests(unittest.TestCase):
                 self.assertTrue(notifier.send(ev, cfg_wh, prefer_gi=False))
 
             self.assertFalse(notifier._send_webhook(ev, "file:///etc/passwd"))
+
+
+class BuffaloAndMultiCoinTests(unittest.TestCase):
+    def test_bra_buffalo_matches_gold_rollover_and_excludes_silver_and_bars(self) -> None:
+        from maple_pulse.models import COIN_TARGETS
+
+        payload = {
+            "checked": 1798575257,
+            "spot": {"gold": 3541.87, "gold_chg": -1.4},
+            "in_stock": [
+                {
+                    "name": "1 oz 2026 America 250 Buffalo Silver Round, Tube of 20",
+                    "url": "https://www.costco.com/p/-/1-oz-2026-america-250-buffalo-silver-round/4201090001",
+                    "metal": "silver",
+                    "since": 1798567900,
+                },
+                {
+                    "name": "10 oz 2026 Sunshine Minting America 250 Buffalo Silver Round",
+                    "url": "https://www.costco.com/p/-/10-oz-buffalo-silver/4201090002",
+                    "metal": "silver",
+                    "since": 1798567905,
+                },
+                {
+                    "name": "1 oz Gold Bar PAMP American Buffalo (New in Assay)",
+                    "url": "https://www.costco.com/p/-/1-oz-gold-bar-pamp-american-buffalo/4000284893",
+                    "metal": "gold",
+                    "since": 1798567910,
+                },
+            ],
+            "last_by_name": {
+                "1 oz 2026 America 250 Buffalo Silver Round, Tube of 20": {
+                    "when": "Dec 30, 1:00 PM",
+                    "lasted": "7h 14m",
+                },
+                "2026 1 oz American Buffalo Gold Coin": {
+                    "when": "Dec 1, 2:32 PM",
+                    "lasted": "1h 8m",
+                },
+            },
+        }
+        rd_oos = parse_bra_payload(payload, target=COIN_TARGETS["buffalo"])
+        self.assertTrue(rd_oos.ok)
+        self.assertFalse(rd_oos.in_stock)
+        self.assertIn("Dec 1, 2:32 PM ET", rd_oos.last_drop_summary)
+
+        payload["in_stock"].append(
+            {
+                "name": "2027 1 oz American Buffalo Gold Coin",
+                "url": "https://www.costco.com/p/-/2027-1-oz-american-buffalo-gold-coin/4201099999",
+                "metal": "gold",
+                "since": 1798715000,
+            }
+        )
+        rd_in = parse_bra_payload(payload, target=COIN_TARGETS["buffalo"])
+        self.assertTrue(rd_in.in_stock)
+        self.assertEqual(
+            rd_in.matched_url,
+            "https://www.costco.com/p/-/2027-1-oz-american-buffalo-gold-coin/4201099999",
+        )
+
+    def test_multi_transition_fires_independent_buffalo_alert(self) -> None:
+        from maple_pulse.models import COIN_TARGETS, MultiScanSnapshot
+        from maple_pulse.monitor import MultiMonitorState, evaluate_multi_transition
+
+        cfg = PulseConfig(notify_initial_in_stock=False)
+        mstate = MultiMonitorState(
+            coins={
+                "maple": MonitorState(was_in_stock=True, last_alerted_window_key="since-100"),
+                "buffalo": MonitorState(was_in_stock=False),
+            }
+        )
+        maple_snap = merge_readings(
+            SourceReading(source="CGI", ok=True, in_stock=True, maple_price=3659.99),
+            SourceReading(source="BRA", ok=True, in_stock=True, spot_price=3541.87, in_stock_since_epoch=100.0),
+            cfg,
+            target=COIN_TARGETS["maple"],
+            now_epoch=1000.0,
+        )
+        buffalo_snap = merge_readings(
+            SourceReading(source="CGI", ok=True, in_stock=True, maple_price=3899.99),
+            SourceReading(
+                source="BRA",
+                ok=True,
+                in_stock=True,
+                spot_price=3541.87,
+                in_stock_since_epoch=990.0,
+                matched_url="https://www.costco.com/p/-/2027-1-oz-american-buffalo-gold-coin/4201099999",
+            ),
+            cfg,
+            target=COIN_TARGETS["buffalo"],
+            now_epoch=1000.0,
+        )
+        multi = MultiScanSnapshot(
+            timestamp_epoch=1000.0,
+            spot_price=3541.87,
+            spot_change_pct=-1.4,
+            spot_source="BRA",
+            coins={"maple": maple_snap, "buffalo": buffalo_snap},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            events = evaluate_multi_transition(multi, mstate, cfg, cache_dir=Path(td))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].coin_key, "buffalo")
+        self.assertIn("Buffalo", events[0].title)
+        self.assertIn("4201099999", events[0].url)
+
+    def test_render_multi_hud_on_4k_surface(self) -> None:
+        import cairo
+        from maple_pulse.background_hud import render_multi_hud_on_surface
+        from maple_pulse.models import COIN_TARGETS, MultiScanSnapshot
+        from maple_pulse.monitor import MultiMonitorState
+
+        cfg = PulseConfig()
+        pts = extract_14d_daily_history(SAMPLE_PRODUCT_DATA_HTML, days=14)
+        maple_snap = merge_readings(
+            SourceReading(source="CGI", ok=True, in_stock=True, maple_price=3659.99, daily_history_14d=pts),
+            SourceReading(source="BRA", ok=True, in_stock=True, spot_price=3541.87, spot_change_pct=-1.4),
+            cfg,
+            target=COIN_TARGETS["maple"],
+        )
+        buffalo_snap = merge_readings(
+            SourceReading(source="CGI", ok=True, in_stock=False, maple_price=3899.99, daily_history_14d=pts),
+            SourceReading(source="BRA", ok=True, in_stock=False, spot_price=3541.87, last_drop_summary="Dec 1, 2:32 PM ET (1h 8m)"),
+            cfg,
+            target=COIN_TARGETS["buffalo"],
+        )
+        multi = MultiScanSnapshot(
+            timestamp_epoch=1798575300.0,
+            spot_price=3541.87,
+            spot_change_pct=-1.4,
+            spot_source="BRA",
+            coins={"maple": maple_snap, "buffalo": buffalo_snap},
+        )
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 3840, 2160)
+        cr = cairo.Context(surf)
+        cr.set_source_rgb(0.05, 0.07, 0.09)
+        cr.paint()
+        before = bytes(surf.get_data())
+        bx, by, bw, bh = render_multi_hud_on_surface(surf, multi, MultiMonitorState(), cfg, "STANDARD")
+        surf.flush()
+        after = bytes(surf.get_data())
+        surf.finish()
+        self.assertGreater(bw, 1200)
+        self.assertGreater(bh, 800)
+        self.assertNotEqual(before, after)
 
 
 if __name__ == "__main__":

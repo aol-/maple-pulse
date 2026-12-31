@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any
+from urllib.parse import quote_plus
 
 DEFAULT_SKU = "4201073060"
 DEFAULT_ITEM_ID = "2135824"
@@ -20,9 +21,66 @@ COSTCO_PRODUCT_URL = (
 )
 COSTCO_SEARCH_URL = "https://www.costco.com/s?keyword=4201073060"
 
+BUFFALO_SKU = "4000430540"
+BUFFALO_ITEM_ID = "2026791"
+BUFFALO_PRODUCT_NAME = "1 oz American Buffalo Gold Coin"
+BUFFALO_PRODUCT_URL = (
+    "https://www.costco.com/p/-/2026-1-oz-american-buffalo-gold-coin/4000430540"
+)
+
 BRA_STATUS_URL = "https://bullionrestockalerts.com/status.json"
 CGI_ITEM_URL_TEMPLATE = "https://costcogoldinventory.com/online-inventory/{item_id}"
 PAXG_SPOT_URL = "https://api.coinbase.com/v2/prices/PAXG-USD/spot"
+
+
+@dataclass(frozen=True)
+class CoinTarget:
+    key: str
+    short_name: str
+    product_name: str
+    sku: str
+    item_id: str
+    target_year: str
+    product_url: str
+    search_query: str
+    match_phrases: tuple[str, ...]
+    exclude_words: tuple[str, ...] = ("silver", "round", "tube", "bar", "pamp", "gram")
+
+    @property
+    def search_url(self) -> str:
+        return f"https://www.costco.com/s?keyword={quote_plus(self.search_query)}"
+
+    @property
+    def cgi_url(self) -> str:
+        return CGI_ITEM_URL_TEMPLATE.format(item_id=self.item_id)
+
+
+COIN_TARGETS: dict[str, CoinTarget] = {
+    "maple": CoinTarget(
+        key="maple",
+        short_name="2027 RCM Gold Maple",
+        product_name=DEFAULT_PRODUCT_NAME,
+        sku=DEFAULT_SKU,
+        item_id=DEFAULT_ITEM_ID,
+        target_year=DEFAULT_TARGET_YEAR,
+        product_url=COSTCO_PRODUCT_URL,
+        search_query=DEFAULT_SKU,
+        match_phrases=("maple leaf",),
+        exclude_words=("silver", "round", "tube", "bar", "pamp", "gram"),
+    ),
+    "buffalo": CoinTarget(
+        key="buffalo",
+        short_name="1 oz US Gold Buffalo",
+        product_name=BUFFALO_PRODUCT_NAME,
+        sku=BUFFALO_SKU,
+        item_id=BUFFALO_ITEM_ID,
+        target_year="",  # Catch both 2026 and upcoming 2027 US Mint Gold Buffalo coins
+        product_url=BUFFALO_PRODUCT_URL,
+        search_query="American Buffalo Gold Coin",
+        match_phrases=("american buffalo", "buffalo gold coin", "gold buffalo"),
+        exclude_words=("silver", "round", "tube", "bar", "pamp", "gram"),
+    ),
+}
 
 
 def atomic_write_text(path: Path, content: str, mode: int | None = None) -> None:
@@ -55,6 +113,10 @@ def default_state_path() -> Path:
     xdg = os.environ.get("XDG_STATE_HOME")
     base = Path(xdg) if xdg else Path.home() / ".local" / "state"
     return base / "maple-pulse" / "state.json"
+
+
+def default_multi_state_path() -> Path:
+    return default_state_path().parent / "multi_state.json"
 
 
 def _coerce_typed_field(raw_val: Any, default_val: Any) -> Any:
@@ -267,6 +329,8 @@ class SourceReading:
     prev_window_premium_pct: float | None = None
     prev_window_date_label: str = ""
     daily_history_14d: list[DailyPricePoint] = field(default_factory=list)
+    matched_url: str = ""
+    matched_name: str = ""
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -294,9 +358,23 @@ class ScanSnapshot:
     daily_history_14d: list[DailyPricePoint] = field(default_factory=list)
     diagnostics: dict[str, Any] | None = None
     error: str | None = None
+    coin_key: str = "maple"
+    short_name: str = "2027 RCM Gold Maple"
+    product_name: str = DEFAULT_PRODUCT_NAME
+    sku: str = DEFAULT_SKU
+    item_id: str = DEFAULT_ITEM_ID
+    product_url: str = COSTCO_PRODUCT_URL
+    search_url: str = COSTCO_SEARCH_URL
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "coin_key": self.coin_key,
+            "short_name": self.short_name,
+            "product_name": self.product_name,
+            "sku": self.sku,
+            "item_id": self.item_id,
+            "product_url": self.product_url,
+            "search_url": self.search_url,
             "timestamp_epoch": self.timestamp_epoch,
             "in_stock": self.in_stock,
             "status_headline": self.status_headline,
@@ -318,10 +396,31 @@ class ScanSnapshot:
 
 
 @dataclass
+class MultiScanSnapshot:
+    timestamp_epoch: float
+    spot_price: float | None
+    spot_change_pct: float | None
+    spot_source: str
+    coins: dict[str, ScanSnapshot] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        primary = self.coins.get("maple") or next(iter(self.coins.values()), None)
+        out: dict[str, Any] = primary.to_dict() if primary is not None else {}
+        out["timestamp_epoch"] = self.timestamp_epoch
+        out["spot_price"] = self.spot_price
+        out["spot_change_pct"] = self.spot_change_pct
+        out["spot_source"] = self.spot_source
+        out["coins"] = {k: v.to_dict() for k, v in self.coins.items()}
+        return out
+
+
+@dataclass
 class AlertEvent:
-    kind: str  # "restock" | "below_spot" | "test"
+    kind: str  # "restock" | "below_spot" | "price_drop" | "test"
     title: str
     body: str
     url: str = COSTCO_PRODUCT_URL
     is_drip: bool = False
+    coin_key: str = "maple"
+    action_label: str = "Open Costco"
     meta: dict[str, Any] = field(default_factory=dict)
