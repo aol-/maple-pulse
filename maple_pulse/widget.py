@@ -341,7 +341,7 @@ class DailyPriceChart(Gtk.DrawingArea):
         self.set_hexpand(True)
         self._title = title
         self._points: list[DailyPricePoint] = []
-        self._rewards_pct: float = 1.0
+        self._rewards_pct: float = 3.0
         self._tax_pct: float = 0.0
         self.set_draw_func(self._on_draw)
 
@@ -352,7 +352,7 @@ class DailyPriceChart(Gtk.DrawingArea):
     def set_series(
         self,
         points: list[DailyPricePoint],
-        rewards_pct: float = 1.0,
+        rewards_pct: float = 3.0,
         tax_pct: float = 0.0,
         title: str | None = None,
     ) -> None:
@@ -445,7 +445,7 @@ class CoinColumnWidget(Gtk.Box):
         price_box.append(p_left)
 
         p_right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self._net_hdr = Gtk.Label(label="NET (1% CARD)")
+        self._net_hdr = Gtk.Label(label="NET (3% EXEC+1%)")
         self._net_hdr.set_xalign(1.0)
         self._net_hdr.add_css_class("metric-label")
         self._net_lbl = Gtk.Label(label="—")
@@ -475,7 +475,7 @@ class CoinColumnWidget(Gtk.Box):
             return ll, vl
 
         _, self._sticker_lbl = _row("Sticker vs Spot")
-        self._net_row_lbl, self._net_verdict_lbl = _row("Net (1% Card) vs Spot")
+        self._net_row_lbl, self._net_verdict_lbl = _row("Net (3% Exec+1%) vs Spot")
         self._price_tr_row_lbl, self._price_tr_lbl = _row("Price vs Prev")
         _, self._gap_tr_lbl = _row("Spot Gap Δ")
 
@@ -552,7 +552,16 @@ class CoinColumnWidget(Gtk.Box):
         self._price_lbl.set_label(f"${snap.maple_price:,.2f}" if snap.maple_price else "—")
         self._net_hdr.set_label(f"NET ({rew_lbl.upper()})")
         self._net_row_lbl.set_label(f"Net ({rew_lbl}) vs Spot")
-        if abs(config.rewards_pct - 1.0) < 0.05 and snap.maple_price is not None and snap.spot_price is not None:
+        if abs(config.rewards_pct - 3.0) < 0.05 and snap.maple_price is not None:
+            self._exec_hint_lbl.set_label(
+                f"2% Exec -${snap.maple_price * 0.02:,.2f} + 1% Card -${snap.maple_price * 0.01:,.2f}"
+            )
+            self._exec_hint_lbl.set_visible(True)
+        elif abs(config.rewards_pct - 4.0) < 0.05 and snap.maple_price is not None:
+            half_usd = snap.maple_price * 0.02
+            self._exec_hint_lbl.set_label(f"2% Exec -${half_usd:,.2f} + 2% Card -${half_usd:,.2f}")
+            self._exec_hint_lbl.set_visible(True)
+        elif abs(config.rewards_pct - 1.0) < 0.05 and snap.maple_price is not None and snap.spot_price is not None:
             exec_sp = compute_spread(snap.maple_price, snap.spot_price, rewards_pct=3.0, tax_pct=config.tax_pct)
             es = "+" if exec_sp.net_delta >= 0 else "-"
             self._exec_hint_lbl.set_label(f"w/ +2% Exec (3%): ${exec_sp.net_price:,.2f} ({es}${abs(exec_sp.net_delta):,.0f})")

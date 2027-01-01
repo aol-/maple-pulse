@@ -384,6 +384,15 @@ def draw_14d_price_chart(
     # Intraday high-low wicks, daily markers & non-overlapping delta callout labels
     last_label_x = -9999.0
     alt_flip = False
+    placed_boxes: list[tuple[float, float, float, float]] = []
+
+    def _overlaps_any(bx0: float, by0: float, bx1: float, by1: float) -> bool:
+        pad_g = 2.0 * u
+        for ox0, oy0, ox1, oy1 in placed_boxes:
+            if bx0 - pad_g < ox1 and bx1 + pad_g > ox0 and by0 - pad_g < oy1 and by1 + pad_g > oy0:
+                return True
+        return False
+
     for k, (cx_p, cy_p, idx, pt) in enumerate(coords):
         is_last = k == len(coords) - 1
 
@@ -427,21 +436,6 @@ def draw_14d_price_chart(
             tag = f"{sign}${abs(eff_delta):,.0f}"
             tw_t, th_t = _measure_text(cr, tag, 8.0 * u, weight="Bold", family="Monospace")
 
-            # Place DOWN callouts cleanly below downward nodes (away from Sticker line above);
-            # alternate if adjacent to previous callout or near plot boundaries.
-            close_to_prev = (cx_p - last_label_x) < (tw_t + 10.0 * u)
-            if close_to_prev:
-                place_below = not alt_flip
-            else:
-                place_below = eff_delta < 0
-
-            if place_below and (cy_p + th_t + 8.0 * u > plot_y + plot_h):
-                place_below = False
-            elif (not place_below) and (cy_p - th_t - 8.0 * u < plot_y):
-                place_below = True
-            alt_flip = place_below
-
-            lbl_y = (cy_p + 6.5 * u) if place_below else (cy_p - th_t - 6.5 * u)
             lbl_x = cx_p
             align = "center"
             if is_last or (cx_p + tw_t / 2.0 > plot_x + plot_w - 2.0 * u):
@@ -452,8 +446,43 @@ def draw_14d_price_chart(
                 align = "left"
 
             bg_x = lbl_x - tw_t if align == "right" else (lbl_x - tw_t / 2.0 if align == "center" else lbl_x)
-            _rounded_rect(cr, bg_x - 2.5 * u, lbl_y - 1.0 * u, tw_t + 5.0 * u, th_t + 2.0 * u, 3.0 * u)
-            cr.set_source_rgba(0.04, 0.07, 0.06, 0.84)
+            box_x0 = bg_x - 2.5 * u
+            box_x1 = box_x0 + tw_t + 5.0 * u
+
+            close_to_prev = (cx_p - last_label_x) < (tw_t + 10.0 * u)
+            prefer_below = (not alt_flip) if close_to_prev else (eff_delta < 0)
+
+            y_below_1 = cy_p + 5.5 * u
+            y_above_1 = cy_p - th_t - 5.5 * u
+            y_above_2 = cy_p - 2.0 * th_t - 10.0 * u
+            y_below_2 = cy_p + th_t + 10.0 * u
+
+            candidates = (
+                [(y_below_1, True), (y_above_1, False), (y_above_2, False), (y_below_2, True)]
+                if prefer_below
+                else [(y_above_1, False), (y_below_1, True), (y_above_2, False), (y_below_2, True)]
+            )
+
+            chosen_y: float | None = None
+            chosen_below = prefer_below
+            for cand_y, is_b in candidates:
+                by0 = cand_y - 1.0 * u
+                by1 = by0 + th_t + 2.0 * u
+                if by0 >= plot_y + 1.0 * u and by1 <= plot_y + plot_h - 1.0 * u and not _overlaps_any(box_x0, by0, box_x1, by1):
+                    chosen_y = cand_y
+                    chosen_below = is_b
+                    break
+            if chosen_y is None:
+                chosen_y = max(plot_y + 2.0 * u, min(plot_y + plot_h - th_t - 2.0 * u, y_below_1 if prefer_below else y_above_1))
+
+            alt_flip = chosen_below
+            lbl_y = chosen_y
+            box_y0 = lbl_y - 1.0 * u
+            box_y1 = box_y0 + th_t + 2.0 * u
+            placed_boxes.append((box_x0, box_y0, box_x1, box_y1))
+
+            _rounded_rect(cr, box_x0, box_y0, tw_t + 5.0 * u, th_t + 2.0 * u, 3.0 * u)
+            cr.set_source_rgba(0.04, 0.07, 0.06, 0.86)
             cr.fill()
 
             _draw_text(cr, tag, lbl_x, lbl_y, 8.0 * u, col, weight="Bold", family="Monospace", align=align)

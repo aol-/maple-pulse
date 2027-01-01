@@ -73,7 +73,14 @@ def _print_coin_section(snap: ScanSnapshot, config: PulseConfig) -> None:
             f"Net     : ${sp.net_price:,.2f} ({rew_lbl}{tax_note}) -> "
             f"{sp.net_status} ({n_sign}${abs(sp.net_delta):,.2f} / {n_sign}{abs(sp.net_pct):.2f}%)"
         )
-        if abs(config.rewards_pct - 1.0) < 0.05 and snap.maple_price is not None and snap.spot_price is not None:
+        if abs(config.rewards_pct - 3.0) < 0.05 and snap.maple_price is not None:
+            ex_usd = snap.maple_price * 0.02
+            cd_usd = snap.maple_price * 0.01
+            tot_usd = snap.maple_price * 0.03
+            print(
+                f"Stack   : -${ex_usd:,.2f} (2% Executive) + -${cd_usd:,.2f} (1% Card) = -${tot_usd:,.2f} total cashback"
+            )
+        elif abs(config.rewards_pct - 1.0) < 0.05 and snap.maple_price is not None and snap.spot_price is not None:
             ex = compute_spread(snap.maple_price, snap.spot_price, rewards_pct=3.0, tax_pct=config.tax_pct)
             e_sign = "+" if ex.net_delta >= 0 else "-"
             print(
@@ -328,7 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--state", help="Optional path to state.json override")
         p.add_argument("--sku", help="Costco product SKU override (Maple single-coin mode)")
         p.add_argument("--item-id", help="Tracker item ID override (Maple single-coin mode)")
-        p.add_argument("--rewards-pct", type=float, help="Rewards cashback %% (default: 1.0)")
+        p.add_argument("--rewards-pct", type=float, help="Rewards cashback %% (default: 3.0 — 2%% Exec + 1%% Card)")
         p.add_argument("--tax-pct", type=float, help="State sales tax %% (default: 0.0)")
         p.add_argument("--interval", type=int, help="Standard scan interval in seconds (default: 90)")
         p.add_argument("--peak-interval", type=int, help="Peak 11 AM–2 PM ET scan interval in seconds (default: 45)")

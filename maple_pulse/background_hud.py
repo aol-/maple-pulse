@@ -978,7 +978,42 @@ def _render_coin_column(
                 (0.54, 0.67, 0.60, 0.90),
                 family="Monospace",
             )
-        if abs(config.rewards_pct - 1.0) < 0.05 and snap.spot_price is not None:
+        if abs(config.rewards_pct - 3.0) < 0.05:
+            exec_usd = snap.maple_price * 0.02
+            card_usd = snap.maple_price * 0.01
+            e_col = (
+                (0.43, 0.91, 0.72, 0.96)
+                if (snap.spread is not None and snap.spread.net_status == "BELOW SPOT")
+                else (0.64, 0.78, 0.70, 0.94)
+            )
+            _draw_text(
+                cr,
+                f"2% Exec -${exec_usd:,.2f} · 1% Card -${card_usd:,.2f}",
+                ir - 9.0 * u,
+                p_box_y + 42.0 * u,
+                8.0 * u,
+                e_col,
+                family="Monospace",
+                align_right=True,
+            )
+        elif abs(config.rewards_pct - 4.0) < 0.05:
+            half_usd = snap.maple_price * 0.02
+            e_col = (
+                (0.43, 0.91, 0.72, 0.96)
+                if (snap.spread is not None and snap.spread.net_status == "BELOW SPOT")
+                else (0.64, 0.78, 0.70, 0.94)
+            )
+            _draw_text(
+                cr,
+                f"2% Exec -${half_usd:,.2f} · 2% Card -${half_usd:,.2f}",
+                ir - 9.0 * u,
+                p_box_y + 42.0 * u,
+                8.0 * u,
+                e_col,
+                family="Monospace",
+                align_right=True,
+            )
+        elif abs(config.rewards_pct - 1.0) < 0.05 and snap.spot_price is not None:
             exec_sp = compute_spread(
                 snap.maple_price,
                 snap.spot_price,
