@@ -16,7 +16,15 @@ import time
 from typing import Sequence
 
 from . import APP_ID, __version__
-from .models import COIN_TARGETS, AlertEvent, MultiScanSnapshot, PulseConfig, ScanSnapshot
+from .models import (
+    COIN_TARGETS,
+    AlertEvent,
+    MultiScanSnapshot,
+    PulseConfig,
+    ScanSnapshot,
+    compute_spread,
+    format_rewards_label,
+)
 from .monitor import (
     ET_ZONE,
     MonitorState,
@@ -59,11 +67,19 @@ def _print_coin_section(snap: ScanSnapshot, config: PulseConfig) -> None:
         print(
             f"Sticker : {sp.sticker_status} ({s_sign}${abs(sp.sticker_delta):,.2f} / {s_sign}{abs(sp.sticker_pct):.2f}%)"
         )
+        rew_lbl = format_rewards_label(config.rewards_pct)
         tax_note = f" + {config.tax_pct:g}% tax" if config.tax_pct > 0 else ""
         print(
-            f"Net     : ${sp.net_price:,.2f} ({config.rewards_pct:g}% rewards{tax_note}) -> "
+            f"Net     : ${sp.net_price:,.2f} ({rew_lbl}{tax_note}) -> "
             f"{sp.net_status} ({n_sign}${abs(sp.net_delta):,.2f} / {n_sign}{abs(sp.net_pct):.2f}%)"
         )
+        if abs(config.rewards_pct - 1.0) < 0.05 and snap.maple_price is not None and snap.spot_price is not None:
+            ex = compute_spread(snap.maple_price, snap.spot_price, rewards_pct=3.0, tax_pct=config.tax_pct)
+            e_sign = "+" if ex.net_delta >= 0 else "-"
+            print(
+                f"Exec+1% : ${ex.net_price:,.2f} (2% Exec + 1% Card = 3%{tax_note}) -> "
+                f"{ex.net_status} ({e_sign}${abs(ex.net_delta):,.2f} / {e_sign}{abs(ex.net_pct):.2f}%)"
+            )
 
     if snap.trend is not None:
         tr = snap.trend
@@ -90,8 +106,13 @@ def _print_coin_section(snap: ScanSnapshot, config: PulseConfig) -> None:
         diag = snap.diagnostics
         t14 = diag.get("trend_14d")
         if isinstance(t14, dict):
+            net_part = (
+                f", net({config.rewards_pct:g}%) ${t14['net_min_price']:,.2f}–${t14['net_max_price']:,.2f}"
+                if "net_min_price" in t14 and "net_max_price" in t14 and config.rewards_pct > 0
+                else ""
+            )
             print(
-                f"14D Stat: ${t14['min_price']:,.2f}–${t14['max_price']:,.2f} "
+                f"14D Stat: ${t14['min_price']:,.2f}–${t14['max_price']:,.2f}{net_part} "
                 f"(mean ${t14['mean_price']:,.2f}, z={t14['z_score']:+.2f}, "
                 f"slope {t14['slope_usd_per_day']:+.2f}/d {t14['trend_regime']})"
             )
@@ -307,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--state", help="Optional path to state.json override")
         p.add_argument("--sku", help="Costco product SKU override (Maple single-coin mode)")
         p.add_argument("--item-id", help="Tracker item ID override (Maple single-coin mode)")
-        p.add_argument("--rewards-pct", type=float, help="Rewards cashback %% (default: 4.0)")
+        p.add_argument("--rewards-pct", type=float, help="Rewards cashback %% (default: 1.0)")
         p.add_argument("--tax-pct", type=float, help="State sales tax %% (default: 0.0)")
         p.add_argument("--interval", type=int, help="Standard scan interval in seconds (default: 90)")
         p.add_argument("--peak-interval", type=int, help="Peak 11 AM–2 PM ET scan interval in seconds (default: 45)")

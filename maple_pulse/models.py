@@ -148,7 +148,7 @@ class PulseConfig:
     peak_interval_sec: int = 45
     drip_interval_sec: int = 30
     drip_window_sec: int = 1200  # 20-minute post-sellout cart-expiration watch
-    rewards_pct: float = 4.0  # Executive 2% + 2% card cashback
+    rewards_pct: float = 1.0  # 1% cashback credit card default
     tax_pct: float = 0.0
     sound_enabled: bool = True
     notify_below_spot: bool = True
@@ -222,6 +222,19 @@ class SpreadVerdict:
         return asdict(self)
 
 
+def format_rewards_label(rewards_pct: float, short: bool = False) -> str:
+    """Return a concise human label for common Costco cashback/rewards tiers."""
+    if abs(rewards_pct - 1.0) < 0.05:
+        return "1%" if short else "1% Card"
+    if abs(rewards_pct - 2.0) < 0.05:
+        return "2%" if short else "2% Exec"
+    if abs(rewards_pct - 3.0) < 0.05:
+        return "3%" if short else "3% Exec+1%"
+    if abs(rewards_pct - 4.0) < 0.05:
+        return "4%" if short else "4% Exec+2%"
+    return f"{rewards_pct:g}%"
+
+
 def _classify_delta(delta: float) -> str:
     if delta < -0.005:
         return "BELOW SPOT"
@@ -233,7 +246,7 @@ def _classify_delta(delta: float) -> str:
 def compute_spread(
     maple_price: float,
     spot_price: float,
-    rewards_pct: float = 4.0,
+    rewards_pct: float = 1.0,
     tax_pct: float = 0.0,
 ) -> SpreadVerdict:
     """Compare Costco sticker price and net-after-rewards price against 1 oz gold spot."""

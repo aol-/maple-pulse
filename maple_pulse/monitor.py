@@ -587,13 +587,18 @@ def compute_diagnostics(
         net_14d_usd = round(prices[-1] - prices[0], 2)
         net_14d_pct = round((net_14d_usd / prices[0]) * 100.0, 2) if prices[0] > 0 else 0.0
         observed_days = sum(1 for _, p in valid_series if p.observed)
+        net_factor = 1.0 - (config.rewards_pct / 100.0) + (config.tax_pct / 100.0)
 
         trend_14d = {
             "total_days": len(snapshot.daily_history_14d),
             "observed_days": observed_days,
+            "rewards_pct": round(config.rewards_pct, 2),
             "min_price": round(min_p, 2),
             "max_price": round(max_p, 2),
             "mean_price": round(mean_p, 2),
+            "net_min_price": round(min_p * net_factor, 2),
+            "net_max_price": round(max_p * net_factor, 2),
+            "net_current_price": round(curr_p * net_factor, 2),
             "stddev_price": round(stddev_p, 2),
             "range_usd": range_usd,
             "range_position_pct": range_pos,

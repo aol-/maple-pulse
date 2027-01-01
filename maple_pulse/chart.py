@@ -87,12 +87,21 @@ def draw_14d_price_chart(
     u: float = 1.0,
     title: str = "14-DAY MAPLE DAILY PRICE",
     compact: bool = False,
+    rewards_pct: float = 1.0,
+    tax_pct: float = 0.0,
 ) -> None:
-    """Render a crisp 14-day daily coin price chart showing daily up/down moves."""
+    """Render a crisp 14-day daily coin price chart with Net (after cashback), Sticker, and Gold Spot."""
     import cairo
 
     if not (math.isfinite(w) and math.isfinite(h) and math.isfinite(u)) or w <= 0 or h <= 0 or u <= 0:
         return
+
+    safe_rewards = float(rewards_pct) if (isinstance(rewards_pct, (int, float)) and not isinstance(rewards_pct, bool) and math.isfinite(float(rewards_pct))) else 0.0
+    safe_tax = float(tax_pct) if (isinstance(tax_pct, (int, float)) and not isinstance(tax_pct, bool) and math.isfinite(float(tax_pct))) else 0.0
+    net_factor = 1.0 - (safe_rewards / 100.0) + (safe_tax / 100.0)
+    if not math.isfinite(net_factor) or net_factor <= 0.0:
+        net_factor = 1.0
+    has_net = abs(net_factor - 1.0) >= 1e-4
 
     cr.save()
 
@@ -102,7 +111,7 @@ def draw_14d_price_chart(
         title,
         x,
         y + 1.0 * u,
-        (8.6 if compact else 9.4) * u,
+        (8.4 if compact else 9.4) * u,
         (0.54, 0.70, 0.61, 0.96),
         weight="Bold",
     )
@@ -115,7 +124,7 @@ def draw_14d_price_chart(
     if len(valid_pts) < 2:
         _draw_text(
             cr,
-            "Collecting 14-day daily Maple price history…",
+            "Collecting 14-day daily price history…",
             x + w / 2.0,
             y + h * 0.50,
             10.5 * u,
@@ -125,29 +134,54 @@ def draw_14d_price_chart(
         cr.restore()
         return
 
-    first_p = valid_pts[0][1].price or 0.0
-    last_p = valid_pts[-1][1].price or 0.0
+    def _primary_val(price: float) -> float:
+        return round(price * net_factor, 2) if has_net else round(price, 2)
+
+    first_p = _primary_val(valid_pts[0][1].price or 0.0)
+    last_p = _primary_val(valid_pts[-1][1].price or 0.0)
     net_delta = round(last_p - first_p, 2)
     net_pct = round((net_delta / first_p) * 100.0, 2) if first_p > 0 else 0.0
 
     if net_delta < -0.005:
-        badge_txt = f"14D: ▼ -${abs(net_delta):,.0f} (-{abs(net_pct):.2f}%)"
+        if has_net:
+            badge_txt = (
+                f"Net ${last_p:,.0f} · ▼-${abs(net_delta):,.0f}"
+                if compact
+                else f"14D Net: ▼ -${abs(net_delta):,.0f} (-{abs(net_pct):.2f}%)"
+            )
+        else:
+            badge_txt = f"14D: ▼ -${abs(net_delta):,.0f} (-{abs(net_pct):.2f}%)"
         b_bg = (0.02, 0.31, 0.23, 0.95)
         b_bd = (0.06, 0.73, 0.51, 1.0)
         b_fg = (0.43, 0.91, 0.72, 1.0)
     elif net_delta > 0.005:
-        badge_txt = f"14D: ▲ +${abs(net_delta):,.0f} (+{abs(net_pct):.2f}%)"
+        if has_net:
+            badge_txt = (
+                f"Net ${last_p:,.0f} · ▲+${abs(net_delta):,.0f}"
+                if compact
+                else f"14D Net: ▲ +${abs(net_delta):,.0f} (+{abs(net_pct):.2f}%)"
+            )
+        else:
+            badge_txt = f"14D: ▲ +${abs(net_delta):,.0f} (+{abs(net_pct):.2f}%)"
         b_bg = (0.28, 0.15, 0.03, 0.95)
         b_bd = (0.96, 0.62, 0.04, 1.0)
         b_fg = (0.99, 0.83, 0.30, 1.0)
     else:
-        badge_txt = "14D: ● $0 (0.00%)"
+        if has_net:
+            badge_txt = (
+                f"Net ${last_p:,.0f} · ● $0"
+                if compact
+                else f"14D Net: ● ${last_p:,.0f} (0.00%)"
+            )
+        else:
+            badge_txt = "14D: ● $0 (0.00%)"
         b_bg = (0.14, 0.18, 0.22, 0.92)
         b_bd = (0.45, 0.50, 0.55, 0.9)
         b_fg = (0.86, 0.90, 0.92, 1.0)
 
-    tw, th = _measure_text(cr, badge_txt, 9.2 * u, weight="Bold", family="Monospace")
-    px_pad, py_pad = 7.0 * u, 2.0 * u
+    badge_px = (8.6 if compact else 9.2) * u
+    tw, th = _measure_text(cr, badge_txt, badge_px, weight="Bold", family="Monospace")
+    px_pad, py_pad = 6.5 * u, 2.0 * u
     bw, bh = tw + 2.0 * px_pad, th + 2.0 * py_pad
     _rounded_rect(cr, x + w - bw, y - 1.0 * u, bw, bh, 5.0 * u)
     cr.set_source_rgba(*b_bg)
@@ -160,7 +194,7 @@ def draw_14d_price_chart(
         badge_txt,
         x + w - bw + px_pad,
         y - 1.0 * u + py_pad,
-        9.2 * u,
+        badge_px,
         b_fg,
         weight="Bold",
         family="Monospace",
@@ -183,19 +217,36 @@ def draw_14d_price_chart(
     cr.set_line_width(1.0 * u)
     cr.stroke()
 
-    # Compute Y-axis bounds tightly around Maple daily prices
+    spot_pts = [
+        (idx, float(pt.spot_price))
+        for idx, pt in enumerate(points)
+        if pt.spot_price is not None and math.isfinite(float(pt.spot_price)) and float(pt.spot_price) > 0
+    ]
+    has_spot = len(spot_pts) >= 2
+
+    # Compute Y-axis bounds across Sticker, Net (after cashback), and daily Gold Spot
     all_vals: list[float] = []
     for _, pt in valid_pts:
         if pt.price is not None:
             all_vals.append(pt.price)
+            if has_net:
+                all_vals.append(_primary_val(pt.price))
         if pt.high_price is not None:
             all_vals.append(pt.high_price)
+            if has_net:
+                all_vals.append(_primary_val(pt.high_price))
         if pt.low_price is not None:
             all_vals.append(pt.low_price)
+            if has_net:
+                all_vals.append(_primary_val(pt.low_price))
+    if has_spot:
+        for _, sp_val in spot_pts:
+            all_vals.append(sp_val)
+
     raw_min = min(all_vals)
     raw_max = max(all_vals)
     span = raw_max - raw_min
-    pad_y_val = max(25.0, span * 0.22)
+    pad_y_val = max(22.0, span * 0.18)
     y_min = math.floor((raw_min - pad_y_val) / 10.0) * 10.0
     y_max = math.ceil((raw_max + pad_y_val) / 10.0) * 10.0
     if y_max <= y_min:
@@ -241,8 +292,46 @@ def draw_14d_price_chart(
             align="right",
         )
 
-    # Soft translucent area fill underneath the 14-day price path
-    coords = [(_x_at(idx), _y_at(pt.price or 0.0), idx, pt) for idx, pt in valid_pts]
+    # Reference Series 1: Daily Gold Spot dashed line (XAU/USD)
+    if has_spot:
+        cr.save()
+        cr.set_source_rgba(0.88, 0.78, 0.40, 0.76)
+        cr.set_line_width(1.4 * u)
+        cr.set_dash([4.0 * u, 2.5 * u])
+        for s_idx, (pt_i, sp_val) in enumerate(spot_pts):
+            sx_p, sy_p = _x_at(pt_i), _y_at(sp_val)
+            if s_idx == 0:
+                cr.move_to(sx_p, sy_p)
+            else:
+                cr.line_to(sx_p, sy_p)
+        cr.stroke()
+        cr.restore()
+
+        last_si, last_sv = spot_pts[-1]
+        cr.arc(_x_at(last_si), _y_at(last_sv), 2.4 * u, 0.0, 2.0 * math.pi)
+        cr.set_source_rgba(0.92, 0.82, 0.44, 0.92)
+        cr.fill()
+
+    # Reference Series 2: Subtle Costco Sticker Price line above Net curve when cashback/tax active
+    if has_net and len(valid_pts) >= 2:
+        sticker_coords = [(_x_at(idx), _y_at(pt.price or 0.0), idx, pt) for idx, pt in valid_pts]
+        for k in range(1, len(sticker_coords)):
+            sx0, sy0, _, _ = sticker_coords[k - 1]
+            sx1, sy1, _, pt1 = sticker_coords[k]
+            cr.save()
+            if not pt1.observed:
+                cr.set_dash([3.0 * u, 3.0 * u])
+                cr.set_source_rgba(0.76, 0.84, 0.80, 0.34)
+            else:
+                cr.set_source_rgba(0.76, 0.84, 0.80, 0.48)
+            cr.set_line_width(1.25 * u)
+            cr.move_to(sx0, sy0)
+            cr.line_to(sx1, sy1)
+            cr.stroke()
+            cr.restore()
+
+    # Soft translucent area fill underneath the primary 14-day path (Net when cashback active, else Sticker)
+    coords = [(_x_at(idx), _y_at(_primary_val(pt.price or 0.0)), idx, pt) for idx, pt in valid_pts]
     if len(coords) >= 2:
         cr.save()
         cr.move_to(coords[0][0], plot_y + plot_h - 1.0 * u)
@@ -252,8 +341,11 @@ def draw_14d_price_chart(
         cr.close_path()
         area_grad = cairo.LinearGradient(0, plot_y, 0, plot_y + plot_h)
         if net_delta < -0.005:
-            area_grad.add_color_stop_rgba(0.0, 0.06, 0.73, 0.51, 0.20)
+            area_grad.add_color_stop_rgba(0.0, 0.06, 0.73, 0.51, 0.19)
             area_grad.add_color_stop_rgba(1.0, 0.06, 0.73, 0.51, 0.01)
+        elif has_net:
+            area_grad.add_color_stop_rgba(0.0, 0.24, 0.78, 0.96, 0.16)
+            area_grad.add_color_stop_rgba(1.0, 0.24, 0.78, 0.96, 0.01)
         else:
             area_grad.add_color_stop_rgba(0.0, 0.98, 0.75, 0.14, 0.18)
             area_grad.add_color_stop_rgba(1.0, 0.98, 0.75, 0.14, 0.01)
@@ -261,22 +353,26 @@ def draw_14d_price_chart(
         cr.fill()
         cr.restore()
 
+    flat_col = (0.24, 0.78, 0.96, 1.0) if has_net else (0.98, 0.76, 0.18, 1.0)
+
     def _dir_color(direction: str) -> tuple[float, float, float, float]:
         if direction == "DOWN":
             return (0.13, 0.86, 0.59, 1.0)  # emerald (price dropped)
         if direction == "UP":
             return (0.98, 0.52, 0.30, 1.0)  # coral/amber (price rose)
-        return (0.98, 0.76, 0.18, 1.0)  # bullion gold (steady)
+        return flat_col
 
-    # Segments connecting consecutive days
+    # Segments connecting consecutive days on the primary curve
     for k in range(1, len(coords)):
         x0, y0, _, _ = coords[k - 1]
         x1, y1, _, pt1 = coords[k]
         cr.save()
         if not pt1.observed:
             cr.set_dash([4.0 * u, 3.0 * u])
-            cr.set_source_rgba(0.62, 0.72, 0.67, 0.45)
-            cr.set_line_width(1.5 * u)
+            cr.set_source_rgba(*(
+                (0.24, 0.78, 0.96, 0.65) if has_net else (0.62, 0.72, 0.67, 0.45)
+            ))
+            cr.set_line_width(1.7 * u if has_net else 1.5 * u)
         else:
             cr.set_source_rgba(*_dir_color(pt1.direction))
             cr.set_line_width(2.2 * u)
@@ -291,10 +387,10 @@ def draw_14d_price_chart(
     for k, (cx_p, cy_p, idx, pt) in enumerate(coords):
         is_last = k == len(coords) - 1
 
-        # Intraday range wick (e.g., Dec 28 $3,719.99 -> $3,689.99)
+        # Intraday range wick scaled to primary curve
         if pt.observed and pt.high_price is not None and pt.low_price is not None and pt.high_price > pt.low_price + 0.01:
-            yh = _y_at(pt.high_price)
-            yl = _y_at(pt.low_price)
+            yh = _y_at(_primary_val(pt.high_price))
+            yl = _y_at(_primary_val(pt.low_price))
             cr.save()
             cr.set_source_rgba(*_dir_color(pt.direction))
             cr.set_line_width(1.8 * u)
@@ -304,8 +400,10 @@ def draw_14d_price_chart(
             cr.restore()
 
         if not pt.observed:
-            cr.arc(cx_p, cy_p, 2.0 * u, 0.0, 2.0 * math.pi)
-            cr.set_source_rgba(0.62, 0.72, 0.67, 0.55)
+            cr.arc(cx_p, cy_p, (2.2 if has_net else 2.0) * u, 0.0, 2.0 * math.pi)
+            cr.set_source_rgba(*(
+                (0.24, 0.78, 0.96, 0.72) if has_net else (0.62, 0.72, 0.67, 0.55)
+            ))
             cr.fill()
             continue
 
@@ -322,20 +420,20 @@ def draw_14d_price_chart(
         cr.set_line_width(1.0 * u)
         cr.stroke()
 
-        # Compact up/down dollar delta callout on price-change days
-        if pt.delta_usd is not None and abs(pt.delta_usd) >= 1.0:
-            sign = "-" if pt.delta_usd < 0 else "+"
-            tag = f"{sign}${abs(pt.delta_usd):,.0f}"
-            tw_t, th_t = _measure_text(cr, tag, 8.2 * u, weight="Bold", family="Monospace")
+        # Compact up/down dollar delta callout on price-change days (scaled to net when cashback active)
+        eff_delta = round(pt.delta_usd * net_factor, 2) if (pt.delta_usd is not None and has_net) else pt.delta_usd
+        if eff_delta is not None and abs(eff_delta) >= 1.0:
+            sign = "-" if eff_delta < 0 else "+"
+            tag = f"{sign}${abs(eff_delta):,.0f}"
+            tw_t, th_t = _measure_text(cr, tag, 8.0 * u, weight="Bold", family="Monospace")
 
-            # Default placement: put DOWN callouts cleanly below the downward-sloping
-            # node (away from the incoming diagonal line from above-left), and UP
-            # callouts cleanly above; flip if adjacent to previous callout or near edge.
-            close_to_prev = (cx_p - last_label_x) < (tw_t + 12.0 * u)
+            # Place DOWN callouts cleanly below downward nodes (away from Sticker line above);
+            # alternate if adjacent to previous callout or near plot boundaries.
+            close_to_prev = (cx_p - last_label_x) < (tw_t + 10.0 * u)
             if close_to_prev:
                 place_below = not alt_flip
             else:
-                place_below = pt.delta_usd < 0
+                place_below = eff_delta < 0
 
             if place_below and (cy_p + th_t + 8.0 * u > plot_y + plot_h):
                 place_below = False
@@ -353,13 +451,12 @@ def draw_14d_price_chart(
                 lbl_x = plot_x + 3.0 * u
                 align = "left"
 
-            # Subtle dark backdrop so tags never clash with gridlines or segments
             bg_x = lbl_x - tw_t if align == "right" else (lbl_x - tw_t / 2.0 if align == "center" else lbl_x)
             _rounded_rect(cr, bg_x - 2.5 * u, lbl_y - 1.0 * u, tw_t + 5.0 * u, th_t + 2.0 * u, 3.0 * u)
-            cr.set_source_rgba(0.04, 0.07, 0.06, 0.82)
+            cr.set_source_rgba(0.04, 0.07, 0.06, 0.84)
             cr.fill()
 
-            _draw_text(cr, tag, lbl_x, lbl_y, 8.2 * u, col, weight="Bold", family="Monospace", align=align)
+            _draw_text(cr, tag, lbl_x, lbl_y, 8.0 * u, col, weight="Bold", family="Monospace", align=align)
             last_label_x = cx_p
 
     # X-axis date ticks (evenly spaced across 14 days)
@@ -382,37 +479,50 @@ def draw_14d_price_chart(
 
     # Compact color legend strip
     leg_y = x_lbl_y + 13.0 * u
-    lx = plot_x
-    for dot_col, label, is_dash in (
+    lx = (x + 2.0 * u) if compact else plot_x
+    net_lbl = (
+        f"{safe_rewards:g}% Net"
+        if (safe_rewards > 0 and safe_tax <= 0)
+        else ("Net" if has_net else ("Steady" if compact else "Steady Drop"))
+    )
+    legend_items: list[tuple[tuple[float, float, float, float], str, bool]] = [
         ((0.13, 0.86, 0.59, 1.0), "Down" if compact else "Price Down", False),
         ((0.98, 0.52, 0.30, 1.0), "Up" if compact else "Price Up", False),
-        ((0.98, 0.76, 0.18, 1.0), "Steady" if compact else "Steady Drop", False),
-        ((0.62, 0.72, 0.67, 0.70), "OOS" if compact else "OOS Carry", True),
-    ):
+        (flat_col, net_lbl, False),
+    ]
+    if has_net:
+        legend_items.append(((0.76, 0.84, 0.80, 0.65), "Sticker", True))
+    else:
+        legend_items.append(((0.62, 0.72, 0.67, 0.70), "OOS" if compact else "OOS Carry", True))
+    if has_spot:
+        legend_items.append(((0.88, 0.78, 0.40, 0.90), "Spot", True))
+
+    gap_leg = (8.5 if compact else 12.0) * u
+    for dot_col, label, is_dash in legend_items:
         if is_dash:
             cr.save()
             cr.set_source_rgba(*dot_col)
             cr.set_line_width(1.5 * u)
             cr.set_dash([3.0 * u, 2.0 * u])
             cr.move_to(lx, leg_y + 5.0 * u)
-            cr.line_to(lx + 11.0 * u, leg_y + 5.0 * u)
+            cr.line_to(lx + 10.0 * u, leg_y + 5.0 * u)
             cr.stroke()
             cr.restore()
-            text_x = lx + 14.0 * u
+            text_x = lx + 13.0 * u
         else:
-            cr.arc(lx + 3.0 * u, leg_y + 5.0 * u, 2.8 * u, 0.0, 2.0 * math.pi)
+            cr.arc(lx + 2.8 * u, leg_y + 5.0 * u, 2.6 * u, 0.0, 2.0 * math.pi)
             cr.set_source_rgba(*dot_col)
             cr.fill()
-            text_x = lx + 8.5 * u
+            text_x = lx + 7.8 * u
 
         ltw, _ = _draw_text(
             cr,
             label,
             text_x,
             leg_y,
-            8.2 * u,
+            (7.9 if compact else 8.2) * u,
             (0.54, 0.68, 0.60, 0.88),
         )
-        lx = text_x + ltw + 12.0 * u
+        lx = text_x + ltw + gap_leg
 
     cr.restore()

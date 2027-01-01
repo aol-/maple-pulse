@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from maple_pulse.cli import main as cli_main
-from maple_pulse.models import PulseConfig, ScanSnapshot, SourceReading, compute_spread
+from maple_pulse.models import PulseConfig, ScanSnapshot, SourceReading, compute_spread, format_rewards_label
 from maple_pulse.monitor import (
     MonitorState,
     compute_backoff_interval,
@@ -120,6 +120,25 @@ class SpreadMathTests(unittest.TestCase):
         self.assertEqual(verdict.sticker_status, "AT SPOT")
         self.assertEqual(verdict.net_status, "AT SPOT")
 
+    def test_default_1pct_card_and_3pct_exec_stack_and_labels(self) -> None:
+        cfg = PulseConfig()
+        self.assertEqual(cfg.rewards_pct, 1.0)
+        v1 = compute_spread(maple_price=3659.99, spot_price=3577.63)
+        self.assertEqual(v1.rewards_pct, 1.0)
+        self.assertAlmostEqual(v1.net_price, 3623.39, places=2)
+        self.assertEqual(v1.net_status, "ABOVE SPOT")
+
+        v3 = compute_spread(maple_price=3659.99, spot_price=3577.63, rewards_pct=3.0)
+        self.assertAlmostEqual(v3.net_price, 3550.19, places=2)
+        self.assertEqual(v3.net_status, "BELOW SPOT")
+
+        self.assertEqual(format_rewards_label(1.0), "1% Card")
+        self.assertEqual(format_rewards_label(1.0, short=True), "1%")
+        self.assertEqual(format_rewards_label(2.0), "2% Exec")
+        self.assertEqual(format_rewards_label(3.0), "3% Exec+1%")
+        self.assertEqual(format_rewards_label(4.0), "4% Exec+2%")
+        self.assertEqual(format_rewards_label(1.5), "1.5%")
+
 
 class ParserAndMergeTests(unittest.TestCase):
     def test_parse_cgi_instock_and_implied_spot(self) -> None:
@@ -190,7 +209,18 @@ class ParserAndMergeTests(unittest.TestCase):
         self.assertAlmostEqual(snap.spot_price or 0, 3525.50, places=2)
         self.assertEqual(snap.spot_source, "Coinbase PAXG-USD (proxy)")
         self.assertIsNotNone(snap.spread)
-        self.assertEqual(snap.spread.net_status, "BELOW SPOT")
+        self.assertAlmostEqual(snap.spread.net_price, 3623.39, places=2)
+        self.assertEqual(snap.spread.net_status, "ABOVE SPOT")
+
+        snap_4pct = merge_readings(
+            cgi,
+            bra,
+            PulseConfig(rewards_pct=4.0),
+            fallback_spot_fn=lambda: (3525.50, "Coinbase PAXG-USD (proxy)"),
+            now_epoch=3000.0,
+        )
+        self.assertIsNotNone(snap_4pct.spread)
+        self.assertEqual(snap_4pct.spread.net_status, "BELOW SPOT")
 
 
 class MonitorStateMachineTests(unittest.TestCase):
@@ -300,10 +330,33 @@ class CliStatusTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         parsed = json.loads(buf.getvalue())
         self.assertTrue(parsed["in_stock"])
+        self.assertEqual(parsed["spread"]["rewards_pct"], 1.0)
+        self.assertAlmostEqual(parsed["spread"]["net_price"], 3623.39, places=2)
         self.assertEqual(parsed["spread"]["sticker_status"], "ABOVE SPOT")
-        self.assertEqual(parsed["spread"]["net_status"], "BELOW SPOT")
+        self.assertEqual(parsed["spread"]["net_status"], "ABOVE SPOT")
         self.assertIn("trend", parsed)
         self.assertEqual(parsed["trend"]["price_direction"], "DECREASED")
+
+        # Verify explicit 3% (2% Exec + 1% Card) & 4% overrides via CLI
+        snap_3 = merge_readings(cgi, bra, PulseConfig(rewards_pct=3.0), now_epoch=1798575300.0)
+        buf3 = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            iso_state = Path(td) / "state.json"
+            with patch("maple_pulse.cli.scan_once", return_value=snap_3), patch("sys.stdout", buf3):
+                rc3 = cli_main(["status", "--coin", "maple", "--rewards-pct", "3.0", "--json", "--state", str(iso_state)])
+        self.assertEqual(rc3, 0)
+        parsed3 = json.loads(buf3.getvalue())
+        self.assertAlmostEqual(parsed3["spread"]["net_price"], 3550.19, places=2)
+
+        snap_4 = merge_readings(cgi, bra, PulseConfig(rewards_pct=4.0), now_epoch=1798575300.0)
+        buf4 = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            iso_state = Path(td) / "state.json"
+            with patch("maple_pulse.cli.scan_once", return_value=snap_4), patch("sys.stdout", buf4):
+                rc4 = cli_main(["status", "--coin", "maple", "--rewards-pct", "4.0", "--json", "--state", str(iso_state)])
+        self.assertEqual(rc4, 0)
+        parsed4 = json.loads(buf4.getvalue())
+        self.assertEqual(parsed4["spread"]["net_status"], "BELOW SPOT")
 
 
 class TrendAndPriceDropTests(unittest.TestCase):
@@ -518,17 +571,28 @@ class DailyChart14dTests(unittest.TestCase):
         from maple_pulse.chart import draw_14d_price_chart
 
         pts = extract_14d_daily_history(SAMPLE_PRODUCT_DATA_HTML, days=14)
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 460, 160)
-        cr = cairo.Context(surf)
-        cr.set_source_rgb(0.04, 0.06, 0.05)
-        cr.paint()
-        before = bytes(surf.get_data())
+        for compact, rewards in ((False, 1.0), (True, 1.0), (True, 0.0)):
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 460, 160)
+            cr = cairo.Context(surf)
+            cr.set_source_rgb(0.04, 0.06, 0.05)
+            cr.paint()
+            before = bytes(surf.get_data())
 
-        draw_14d_price_chart(cr, 8.0, 8.0, 444.0, 144.0, pts, u=1.0)
-        surf.flush()
-        after = bytes(surf.get_data())
-        self.assertNotEqual(before, after)
-        surf.finish()
+            draw_14d_price_chart(
+                cr,
+                8.0,
+                8.0,
+                444.0,
+                144.0,
+                pts,
+                u=1.0,
+                compact=compact,
+                rewards_pct=rewards,
+            )
+            surf.flush()
+            after = bytes(surf.get_data())
+            self.assertNotEqual(before, after)
+            surf.finish()
 
 
 class LongUptimeResilienceAndDiagnosticsTests(unittest.TestCase):
@@ -635,6 +699,8 @@ class LongUptimeResilienceAndDiagnosticsTests(unittest.TestCase):
         self.assertEqual(diag["source_agreement"], "DISAGREE")
         self.assertEqual(diag["deal_rating"], "STRONG_BUY")
         self.assertIsNotNone(diag["trend_14d"])
+        self.assertEqual(diag["trend_14d"]["rewards_pct"], 4.0)
+        self.assertAlmostEqual(diag["trend_14d"]["net_min_price"], round(3659.99 * 0.96, 2), places=2)
         self.assertEqual(diag["trend_14d"]["trend_regime"], "FALLING")
         self.assertLess(diag["trend_14d"]["slope_usd_per_day"], 0.0)
         self.assertLess(diag["trend_14d"]["z_score"], -1.5)
@@ -719,7 +785,7 @@ class LongUptimeResilienceAndDiagnosticsTests(unittest.TestCase):
             )
             loaded_cfg = PulseConfig.load(cfg_p)
             self.assertEqual(loaded_cfg.interval_sec, 90)
-            self.assertEqual(loaded_cfg.rewards_pct, 4.0)
+            self.assertEqual(loaded_cfg.rewards_pct, 1.0)
             self.assertEqual(loaded_cfg.bg_scale, 1.0)
             self.assertEqual(loaded_cfg.bg_position, "top-right")
             self.assertTrue(loaded_cfg.sound_enabled)

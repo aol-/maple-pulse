@@ -26,7 +26,9 @@ from .models import (
     PulseConfig,
     ScanSnapshot,
     atomic_write_text,
+    compute_spread,
     default_config_path,
+    format_rewards_label,
 )
 from .monitor import ET_ZONE, MonitorState, MultiMonitorState, is_in_drip_watch
 
@@ -523,8 +525,9 @@ def render_hud_on_surface(
     _draw_text(cr, m_hdr, rx, box_y + 7.0 * u, 9.0 * u, (0.52, 0.67, 0.59, 0.95), weight="Bold")
     maple_txt = f"${snap.maple_price:,.2f}" if snap.maple_price is not None else "—"
     _draw_text(cr, maple_txt, rx, box_y + 20.0 * u, 21.0 * u, (0.98, 0.75, 0.14, 1.0), weight="Bold", family="Monospace")
+    rew_lbl = format_rewards_label(config.rewards_pct)
     net_sub = (
-        f"Net ({config.rewards_pct:g}% back): ${snap.spread.net_price:,.2f}"
+        f"Net ({rew_lbl}): ${snap.spread.net_price:,.2f}"
         if snap.spread is not None
         else "Net after rewards: —"
     )
@@ -544,7 +547,7 @@ def render_hud_on_surface(
     tax_part = f" +{config.tax_pct:g}% tax" if config.tax_pct > 0 else ""
     _draw_text(
         cr,
-        f"Net ({config.rewards_pct:g}% back{tax_part}) vs. Spot",
+        f"Net ({rew_lbl}{tax_part}) vs. Spot",
         ix,
         v2_y + 4.0 * u,
         11.0 * u,
@@ -725,6 +728,11 @@ def render_hud_on_surface(
     cr.line_to(ir, chart_div_y)
     cr.stroke()
 
+    single_chart_title = (
+        f"14-DAY MAPLE PRICE · {rew_lbl.upper()} NET"
+        if (config.rewards_pct > 0 or config.tax_pct > 0)
+        else "14-DAY MAPLE DAILY PRICE"
+    )
     draw_14d_price_chart(
         cr,
         ix,
@@ -733,6 +741,9 @@ def render_hud_on_surface(
         135.0 * u,
         snap.daily_history_14d,
         u=u,
+        title=single_chart_title,
+        rewards_pct=config.rewards_pct,
+        tax_pct=config.tax_pct,
     )
 
     # 5. Footer telemetry bar
@@ -906,8 +917,9 @@ def _render_coin_column(
     _draw_text(cr, sub_line, ix, y + 29.0 * u, 9.0 * u, (0.64, 0.78, 0.70, 0.92))
 
     # 2. Price Strip
+    rew_lbl = format_rewards_label(config.rewards_pct)
     p_box_y = col_y + 53.0 * u
-    p_box_h = 46.0 * u
+    p_box_h = 58.0 * u
     _rounded_rect(cr, ix, p_box_y, iw, p_box_h, 8.0 * u)
     cr.set_source_rgba(0.08, 0.12, 0.10, 0.90)
     cr.fill_preserve()
@@ -916,16 +928,16 @@ def _render_coin_column(
     cr.stroke()
 
     m_hdr = "COSTCO PRICE (LIVE)" if snap.price_is_live else "LAST LISTED PRICE"
-    _draw_text(cr, m_hdr, ix + 9.0 * u, p_box_y + 6.0 * u, 8.2 * u, (0.52, 0.67, 0.59, 0.95), weight="Bold")
+    _draw_text(cr, m_hdr, ix + 9.0 * u, p_box_y + 5.5 * u, 8.2 * u, (0.52, 0.67, 0.59, 0.95), weight="Bold")
     price_txt = f"${snap.maple_price:,.2f}" if snap.maple_price is not None else "—"
-    _draw_text(cr, price_txt, ix + 9.0 * u, p_box_y + 17.5 * u, 19.0 * u, (0.98, 0.75, 0.14, 1.0), weight="Bold", family="Monospace")
+    _draw_text(cr, price_txt, ix + 9.0 * u, p_box_y + 16.5 * u, 18.5 * u, (0.98, 0.75, 0.14, 1.0), weight="Bold", family="Monospace")
 
     if snap.spread is not None:
         _draw_text(
             cr,
-            f"NET ({config.rewards_pct:g}% BACK)",
+            f"NET ({rew_lbl.upper()})",
             ir - 9.0 * u,
-            p_box_y + 6.0 * u,
+            p_box_y + 5.5 * u,
             8.2 * u,
             (0.52, 0.67, 0.59, 0.95),
             weight="Bold",
@@ -935,7 +947,7 @@ def _render_coin_column(
             cr,
             f"${snap.spread.net_price:,.2f}",
             ir - 9.0 * u,
-            p_box_y + 19.0 * u,
+            p_box_y + 17.5 * u,
             16.5 * u,
             (0.43, 0.91, 0.72, 1.0) if snap.spread.net_status == "BELOW SPOT" else (0.95, 0.98, 0.96, 1.0),
             weight="Bold",
@@ -943,14 +955,57 @@ def _render_coin_column(
             align_right=True,
         )
 
+    # Cashback savings + optional +2% Executive stack reference row inside price box
+    if snap.maple_price is not None:
+        if config.rewards_pct > 0:
+            cb_usd = snap.maple_price * (config.rewards_pct / 100.0)
+            _draw_text(
+                cr,
+                f"{config.rewards_pct:g}% Back: -${cb_usd:,.2f}",
+                ix + 9.0 * u,
+                p_box_y + 42.0 * u,
+                8.0 * u,
+                (0.56, 0.74, 0.65, 0.95),
+                family="Monospace",
+            )
+        else:
+            _draw_text(
+                cr,
+                "Cashback: $0.00 (0%)",
+                ix + 9.0 * u,
+                p_box_y + 42.0 * u,
+                8.0 * u,
+                (0.54, 0.67, 0.60, 0.90),
+                family="Monospace",
+            )
+        if abs(config.rewards_pct - 1.0) < 0.05 and snap.spot_price is not None:
+            exec_sp = compute_spread(
+                snap.maple_price,
+                snap.spot_price,
+                rewards_pct=3.0,
+                tax_pct=config.tax_pct,
+            )
+            es = "+" if exec_sp.net_delta >= 0 else "-"
+            e_col = (0.43, 0.91, 0.72, 0.98) if exec_sp.net_status == "BELOW SPOT" else (0.64, 0.78, 0.70, 0.94)
+            _draw_text(
+                cr,
+                f"w/ +2% Exec (3%): ${exec_sp.net_price:,.2f} ({es}${abs(exec_sp.net_delta):,.0f})",
+                ir - 9.0 * u,
+                p_box_y + 42.0 * u,
+                8.0 * u,
+                e_col,
+                family="Monospace",
+                align_right=True,
+            )
+
     # 3. Compact 4 Verdict Rows
-    r_y = col_y + 107.0 * u
+    r_y = col_y + 119.0 * u
     row_step = 23.5 * u
     lbl_px = 9.2 * u
     pill_px = 8.9 * u
 
     _draw_text(cr, "Sticker vs Spot", ix, r_y + 3.0 * u, lbl_px, (0.76, 0.86, 0.80, 0.95), weight="Bold")
-    _draw_text(cr, f"Net ({config.rewards_pct:g}%) vs Spot", ix, r_y + row_step + 3.0 * u, lbl_px, (0.76, 0.86, 0.80, 0.95), weight="Bold")
+    _draw_text(cr, f"Net ({rew_lbl}) vs Spot", ix, r_y + row_step + 3.0 * u, lbl_px, (0.76, 0.86, 0.80, 0.95), weight="Bold")
 
     if snap.spread is not None:
         sp = snap.spread
@@ -1008,8 +1063,8 @@ def _render_coin_column(
     )
 
     # 4. Compact Center-Zero Spot Spread Gauge
-    g_lbl_y = col_y + 207.0 * u
-    bar_y = col_y + 220.0 * u
+    g_lbl_y = col_y + 219.0 * u
+    bar_y = col_y + 232.0 * u
     bar_h = 8.0 * u
     mid_x = ix + iw / 2.0
 
@@ -1081,8 +1136,13 @@ def _render_coin_column(
             cr.stroke()
 
     # 5. Per-Coin 14-Day Daily Price Graph
-    chart_title = "14D MAPLE DAILY" if snap.coin_key == "maple" else "14D BUFFALO DAILY"
-    chart_y = col_y + 239.0 * u
+    coin_short = "MAPLE" if snap.coin_key == "maple" else "BUFFALO"
+    chart_title = (
+        f"14D {coin_short} · {config.rewards_pct:g}% NET"
+        if (config.rewards_pct > 0 or config.tax_pct > 0)
+        else f"14D {coin_short} DAILY"
+    )
+    chart_y = col_y + 251.0 * u
     chart_h = col_y + col_h - chart_y - 8.0 * u
     draw_14d_price_chart(
         cr,
@@ -1094,6 +1154,8 @@ def _render_coin_column(
         u=u,
         title=chart_title,
         compact=True,
+        rewards_pct=config.rewards_pct,
+        tax_pct=config.tax_pct,
     )
 
 
@@ -1116,7 +1178,7 @@ def render_multi_hud_on_surface(
     u = (sh / 1080.0) * scale_mul
 
     card_w = 740.0 * u
-    card_h = 466.0 * u
+    card_h = 486.0 * u
     margin_x = 28.0 * u
     margin_top = 48.0 * u
     margin_bottom = 32.0 * u
@@ -1171,12 +1233,13 @@ def render_multi_hud_on_surface(
 
     # Shared Header: Title + Live XAU/USD Gold Spot badge
     _draw_text(cr, "MAPLE & BUFFALO PULSE", ix, cy + 12.0 * u, 13.5 * u, (0.96, 0.82, 0.38, 1.0), weight="Bold")
+    tax_suffix = f" + {config.tax_pct:g}% Tax" if config.tax_pct > 0 else ""
     _draw_text(
         cr,
-        "Costco 1 oz .9999 Sovereign Gold Tracker · RCM Maple Leaf & US American Buffalo",
+        f"Costco 1 oz .9999 Sovereign Gold · RCM Maple & US Buffalo · {format_rewards_label(config.rewards_pct)} Cashback{tax_suffix}",
         ix,
         cy + 29.0 * u,
-        9.6 * u,
+        9.4 * u,
         (0.56, 0.70, 0.62, 0.95),
     )
 

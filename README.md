@@ -11,13 +11,13 @@ Built for GNOME 50/51+ Wayland desktops with zero third-party PyPI dependencies.
 
 - **Side-by-Side 4K Desktop-Background HUD (`desktop-bg`, Default):** Composites a crisp dual-column frosted-obsidian Cairo + PangoCairo bullion dashboard directly onto your GNOME desktop wallpaper (`org.gnome.desktop.background`) — **zero floating window**, **zero Alt+Tab / Overview clutter**, automatic original-wallpaper backup & user change tracking, `--position` / `--scale` placement, and 1-command `restore-wallpaper` revert.
 - **Compliant Concurrent Multi-Coin Scanner:** Fetches `Bullion Restock Alerts` `status.json` once alongside both `Costco Gold Inventory` 30-second JSON-LD item feeds (`2135824` & `2026791`) in parallel, with newest-timestamp reconciliation and `Coinbase PAXG-USD` spot fallback — never scraping Kasada-protected Costco pages.
-- **Above/Below Spot, Trend Convergence & 14-Day Graphs (Per Coin):** Shows real-time `XAU/USD` spot price, **`ABOVE SPOT` / `BELOW SPOT`** verdicts (`0%` / `2%` / `4%` rewards + optional sales tax `%`), **`PRICE DECREASED` / `INCREASED`** and **`CLOSER TO SPOT` / `FURTHER`** badges with previous-match ghost markers, and dedicated **14-day daily price charts** for both Maple Leaf and American Buffalo.
+- **Above/Below Spot, Trend Convergence & 14-Day Net+Spot Graphs (Per Coin):** Shows real-time `XAU/USD` spot price, **`ABOVE SPOT` / `BELOW SPOT`** verdicts defaulting to a **`1%` cash back card** (with `0%` / `1% Card` / `2% Exec` / `3% Exec+1%` / `4%` presets + optional sales tax `%` and inline **`w/ +2% Exec (3%)`** stack comparison), **`PRICE DECREASED` / `INCREASED`** and **`CLOSER TO SPOT` / `FURTHER`** badges with previous-match ghost markers, and dedicated **14-day daily charts** plotting **Net (`1%` Card)**, **Sticker**, and **Gold Spot** curves for both Maple Leaf and American Buffalo.
 - **Independent Alerts & Long-Uptime Hardening (`v1.4` + `v2.0`):** Fires separate critical desktop/webhook alerts per coin on restocks, live Costco price cuts, and net-below-spot flips, enters `30s` **Drip Watch** whenever *either* coin sells out, uses bounded LRU Cairo surface caching, exponential error backoff, `14D` anomaly/z-score diagnostics (`status --json`), atomic file writes, and safe subprocess reaping.
 
 ## Quick Start
 
 ```bash
-curl -fsSL https://labs.yuup.com/maple-pulse-v2.0.0.tar.gz | tar -xz
+curl -fsSL https://labs.yuup.com/maple-pulse-v2.1.0.tar.gz | tar -xz
 cd maple-pulse && ./install.sh
 ```
 

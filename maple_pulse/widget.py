@@ -24,6 +24,7 @@ from .models import (
     PulseConfig,
     ScanSnapshot,
     compute_spread,
+    format_rewards_label,
 )
 from .monitor import (
     ET_ZONE,
@@ -340,10 +341,26 @@ class DailyPriceChart(Gtk.DrawingArea):
         self.set_hexpand(True)
         self._title = title
         self._points: list[DailyPricePoint] = []
+        self._rewards_pct: float = 1.0
+        self._tax_pct: float = 0.0
         self.set_draw_func(self._on_draw)
 
     def set_points(self, points: list[DailyPricePoint]) -> None:
         self._points = list(points)
+        self.queue_draw()
+
+    def set_series(
+        self,
+        points: list[DailyPricePoint],
+        rewards_pct: float = 1.0,
+        tax_pct: float = 0.0,
+        title: str | None = None,
+    ) -> None:
+        self._points = list(points)
+        self._rewards_pct = rewards_pct
+        self._tax_pct = tax_pct
+        if title is not None:
+            self._title = title
         self.queue_draw()
 
     def _on_draw(self, _area, cr, width: int, height: int) -> None:
@@ -357,6 +374,8 @@ class DailyPriceChart(Gtk.DrawingArea):
             u=1.0,
             title=self._title,
             compact=True,
+            rewards_pct=self._rewards_pct,
+            tax_pct=self._tax_pct,
         )
 
 
@@ -426,14 +445,18 @@ class CoinColumnWidget(Gtk.Box):
         price_box.append(p_left)
 
         p_right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self._net_hdr = Gtk.Label(label="NET (4%)")
+        self._net_hdr = Gtk.Label(label="NET (1% CARD)")
         self._net_hdr.set_xalign(1.0)
         self._net_hdr.add_css_class("metric-label")
         self._net_lbl = Gtk.Label(label="—")
         self._net_lbl.set_xalign(1.0)
         self._net_lbl.add_css_class("metric-value")
+        self._exec_hint_lbl = Gtk.Label(label="")
+        self._exec_hint_lbl.set_xalign(1.0)
+        self._exec_hint_lbl.add_css_class("metric-sub")
         p_right.append(self._net_hdr)
         p_right.append(self._net_lbl)
+        p_right.append(self._exec_hint_lbl)
         price_box.append(p_right)
         self.append(price_box)
 
@@ -452,7 +475,7 @@ class CoinColumnWidget(Gtk.Box):
             return ll, vl
 
         _, self._sticker_lbl = _row("Sticker vs Spot")
-        self._net_row_lbl, self._net_verdict_lbl = _row("Net (4%) vs Spot")
+        self._net_row_lbl, self._net_verdict_lbl = _row("Net (1% Card) vs Spot")
         self._price_tr_row_lbl, self._price_tr_lbl = _row("Price vs Prev")
         _, self._gap_tr_lbl = _row("Spot Gap Δ")
 
@@ -524,10 +547,21 @@ class CoinColumnWidget(Gtk.Box):
             self._open_btn.add_css_class("cta-primary")
             self._sub_lbl.set_label(snap.last_drop_summary or "Monitoring Costco.com restocks")
 
+        rew_lbl = format_rewards_label(config.rewards_pct)
         self._price_hdr.set_label("COSTCO PRICE (LIVE)" if snap.price_is_live else "LAST LISTED PRICE")
         self._price_lbl.set_label(f"${snap.maple_price:,.2f}" if snap.maple_price else "—")
-        self._net_hdr.set_label(f"NET ({config.rewards_pct:g}%)")
-        self._net_row_lbl.set_label(f"Net ({config.rewards_pct:g}%) vs Spot")
+        self._net_hdr.set_label(f"NET ({rew_lbl.upper()})")
+        self._net_row_lbl.set_label(f"Net ({rew_lbl}) vs Spot")
+        if abs(config.rewards_pct - 1.0) < 0.05 and snap.maple_price is not None and snap.spot_price is not None:
+            exec_sp = compute_spread(snap.maple_price, snap.spot_price, rewards_pct=3.0, tax_pct=config.tax_pct)
+            es = "+" if exec_sp.net_delta >= 0 else "-"
+            self._exec_hint_lbl.set_label(f"w/ +2% Exec (3%): ${exec_sp.net_price:,.2f} ({es}${abs(exec_sp.net_delta):,.0f})")
+            self._exec_hint_lbl.set_visible(True)
+        elif snap.maple_price is not None and config.rewards_pct > 0:
+            self._exec_hint_lbl.set_label(f"-${snap.maple_price * (config.rewards_pct / 100.0):,.2f} cashback")
+            self._exec_hint_lbl.set_visible(True)
+        else:
+            self._exec_hint_lbl.set_visible(False)
 
         if snap.spread is not None:
             sp = snap.spread
@@ -586,7 +620,18 @@ class CoinColumnWidget(Gtk.Box):
             self._gap_tr_lbl.set_label("● AWAITING NEXT")
             self._set_verdict_style(self._gap_tr_lbl, "AT SPOT")
 
-        self._chart.set_points(snap.daily_history_14d)
+        coin_short = "MAPLE" if self._coin_key == "maple" else "BUFFALO"
+        c_title = (
+            f"14D {coin_short} · {config.rewards_pct:g}% NET"
+            if (config.rewards_pct > 0 or config.tax_pct > 0)
+            else f"14D {coin_short} DAILY"
+        )
+        self._chart.set_series(
+            snap.daily_history_14d,
+            rewards_pct=config.rewards_pct,
+            tax_pct=config.tax_pct,
+            title=c_title,
+        )
         cgi_tag = "ERR" if not snap.cgi.ok else ("IN" if snap.cgi.in_stock else "OUT")
         bra_tag = "ERR" if not snap.bra.ok else ("IN" if snap.bra.in_stock else "OUT")
         self._src_lbl.set_label(f"CGI 30s: {cgi_tag} · BRA: {bra_tag}")
@@ -668,7 +713,13 @@ class MaplePulseWindow(Adw.ApplicationWindow):
 
         tier_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         first_btn: Gtk.ToggleButton | None = None
-        for pct, label in [(0.0, "0%"), (2.0, "2%"), (4.0, "4% Exec+Card")]:
+        for pct, label in [
+            (0.0, "0%"),
+            (1.0, "1% Card"),
+            (2.0, "2% Exec"),
+            (3.0, "3% Exec+1%"),
+            (4.0, "4%"),
+        ]:
             btn = Gtk.ToggleButton(label=label)
             btn.add_css_class("tier-btn")
             if first_btn is not None:
